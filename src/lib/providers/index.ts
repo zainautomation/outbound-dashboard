@@ -19,10 +19,10 @@ export function isProviderId(value: string): value is ProviderId {
 }
 
 /**
- * Short TTL so the overview and a workspace polling at the same moment share
- * one fetch; a failed refresh serves the last good copy for up to 30 minutes.
+ * Fresh for 45s (the overview and a polling workspace share one fetch), then
+ * served instantly while refreshing in the background, for up to 30 minutes.
  */
-const CACHE = { ttlMs: 20_000, staleMs: 30 * 60_000 }
+const CACHE = { ttlMs: 45_000, staleMs: 30 * 60_000 }
 
 export function fetchProviderData(provider: ProviderId, mcpUrl: string): Promise<ProviderData> {
   return cached(`${provider}:${mcpUrl}`, CACHE, () =>

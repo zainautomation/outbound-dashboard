@@ -46,6 +46,50 @@ function readRoute(): { client: string; view: View } {
   }
 }
 
+/*
+ * The last data each screen showed is kept in localStorage, so a reload paints
+ * real numbers at once and refreshes behind the top progress bar instead of
+ * waiting on the platforms. Scoped to the signed-in user, cleared on sign-out.
+ */
+const SNAP_PREFIX = 'zt:snap:'
+const OVERVIEW_KEY = '__overview__'
+
+function saveSnapshot(username: string, key: string, value: unknown) {
+  try {
+    localStorage.setItem(`${SNAP_PREFIX}${username}:${key}`, JSON.stringify(value))
+  } catch {
+    // Storage full or blocked — the dashboard simply loads live next time.
+  }
+}
+
+function loadSnapshots(username: string): { overview: OverviewData | null; workspaces: Record<string, DashboardData> } {
+  const out: { overview: OverviewData | null; workspaces: Record<string, DashboardData> } = { overview: null, workspaces: {} }
+  try {
+    const prefix = `${SNAP_PREFIX}${username}:`
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (!k?.startsWith(prefix)) continue
+      const value = JSON.parse(localStorage.getItem(k) ?? 'null')
+      const key = k.slice(prefix.length)
+      if (key === OVERVIEW_KEY) out.overview = value
+      else if (value) out.workspaces[key] = value
+    }
+  } catch {
+    // Unreadable storage — start empty.
+  }
+  return out
+}
+
+function clearSnapshots() {
+  try {
+    Object.keys(localStorage)
+      .filter(k => k.startsWith(SNAP_PREFIX))
+      .forEach(k => localStorage.removeItem(k))
+  } catch {
+    // Nothing to clear.
+  }
+}
+
 function writeRoute(client: string, view: View) {
   const hash = `#/${client === ALL_CLIENTS ? 'all' : encodeURIComponent(client)}/${view}`
   if (window.location.hash !== hash) window.history.replaceState(null, '', hash)
@@ -79,6 +123,9 @@ export default function Home() {
     const route = readRoute()
     const allowed = auth.role === 'admin' ? [ALL_CLIENTS, ...auth.clients.map(c => c.id)] : [auth.clientId]
     const client = allowed.includes(route.client) ? route.client : auth.role === 'user' ? auth.clientId : ALL_CLIENTS
+    const snaps = loadSnapshots(auth.username)
+    setOverview(snaps.overview)
+    setWorkspaces(snaps.workspaces)
     setSession(auth)
     setSelectedClient(client)
     setView(client === ALL_CLIENTS ? 'overview' : route.view)
@@ -120,6 +167,7 @@ export default function Home() {
   function logout() {
     clearInterval(intervalRef.current)
     fetch('/api/auth', { method: 'DELETE' }).catch(() => {})
+    clearSnapshots()
     window.history.replaceState(null, '', window.location.pathname)
     setSession(null)
     setWorkspaces({})
@@ -147,20 +195,24 @@ export default function Home() {
       })
       if (res.status === 401) {
         // Session expired or credentials changed — back to sign-in.
+        clearSnapshots()
         setSession(null)
         return
       }
       const json = await res.json()
       if (!res.ok) throw new Error(json.error || 'Sync failed')
       setError('')
-      if (wantsOverview) setOverview(json)
-      else
+      if (wantsOverview) {
+        setOverview(json)
+        saveSnapshot(sess.username, OVERVIEW_KEY, json)
+      } else
         setWorkspaces(prev => {
           // A LinkedIn hiccup on one refresh shouldn't wipe LinkedIn data already on screen.
           const next = json as DashboardData
           const old = prev[clientId]
           const merged =
             next.linkedinError && old?.linkedin ? { ...next, linkedin: old.linkedin, linkedinError: undefined } : next
+          saveSnapshot(sess.username, clientId, merged)
           return { ...prev, [clientId]: merged }
         })
     } catch (e) {

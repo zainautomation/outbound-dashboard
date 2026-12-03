@@ -25,16 +25,12 @@ interface SmartleadAnalytics {
   }
 }
 
+/** The list response also carries SMTP/IMAP passwords — only these fields are ever read. */
 interface SmartleadAccount {
   id: number
   from_email?: string
   username?: string
-}
-
-interface SmartleadWarmup {
-  sent_count?: string | number
-  spam_count?: string | number
-  inbox_count?: string | number
+  warmup_details?: { status?: string; warmup_reputation?: string | number } | null
 }
 
 /**
@@ -112,15 +108,19 @@ function toStatus(raw: string | undefined): CampaignStatus {
 }
 
 /** Smartlead has no 0–100 warmup score, so use inbox placement as the analogue. */
-function inboxPlacement(stats: SmartleadWarmup): number | undefined {
-  const inbox = num(stats.inbox_count)
-  const spam = num(stats.spam_count)
-  const delivered = inbox + spam
-  return delivered > 0 ? Math.round((inbox / delivered) * 100) : undefined
+/** "100%" → 100. The account list carries this, so no per-account warmup calls are needed. */
+function warmupScore(acc: SmartleadAccount): number | undefined {
+  const raw = acc.warmup_details?.warmup_reputation
+  if (raw === undefined || raw === null || raw === '') return undefined
+  const n = parseFloat(String(raw))
+  return Number.isFinite(n) ? Math.round(n) : undefined
 }
 
-/** Per-campaign and per-account calls are serialized in small batches. */
-const BATCH_SIZE = 5
+/** get_email_accounts pages at 100. */
+const ACCOUNT_PAGE = 100
+
+/** Per-campaign analytics calls run in batches. */
+const BATCH_SIZE = 8
 
 async function inBatches<T, R>(items: T[], fn: (item: T) => Promise<R>): Promise<R[]> {
   const results: R[] = []
@@ -128,6 +128,19 @@ async function inBatches<T, R>(items: T[], fn: (item: T) => Promise<R>): Promise
     results.push(...(await Promise.all(items.slice(i, i + BATCH_SIZE).map(fn))))
   }
   return results
+}
+
+async function listAccounts(
+  call: <T>(tool: string, args?: Record<string, unknown>) => Promise<T>,
+): Promise<SmartleadAccount[]> {
+  const all: SmartleadAccount[] = []
+  for (let page = 0; page < 20; page++) {
+    const batch = await call<SmartleadAccount[]>('get_email_accounts', { offset: page * ACCOUNT_PAGE, limit: ACCOUNT_PAGE })
+    const list = Array.isArray(batch) ? batch : []
+    all.push(...list)
+    if (list.length < ACCOUNT_PAGE) break
+  }
+  return all
 }
 
 export async function fetchSmartlead(mcpUrl: string): Promise<ProviderData> {
@@ -144,7 +157,7 @@ export async function fetchSmartlead(mcpUrl: string): Promise<ProviderData> {
 
     const [rawCampaigns, rawAccounts, daily] = await Promise.all([
       call<SmartleadCampaign[]>('get_campaigns'),
-      call<SmartleadAccount[]>('get_email_accounts'),
+      listAccounts(call),
       // Charts are a bonus; a failure here must not blank the workspace.
       fetchDaily(call).catch(() => [] as DailyPoint[]),
     ])
@@ -181,17 +194,10 @@ export async function fetchSmartlead(mcpUrl: string): Promise<ProviderData> {
       })
     ).filter((a): a is CampaignAnalytics => a !== null)
 
-    const accounts: EmailAccount[] = await inBatches(accountList, async acc => {
-      const email = acc.from_email ?? acc.username ?? String(acc.id)
-      try {
-        const stats = await call<SmartleadWarmup>('get_email_warmup_stats', {
-          email_account_id: acc.id,
-        })
-        return { email, warmupScore: inboxPlacement(stats) }
-      } catch {
-        return { email }
-      }
-    })
+    const accounts: EmailAccount[] = accountList.map(acc => ({
+      email: acc.from_email ?? acc.username ?? String(acc.id),
+      warmupScore: warmupScore(acc),
+    }))
 
     // Smartlead's MCP surface has no unread-inbox count.
     return { campaigns, analytics, accounts, daily }
