@@ -80,6 +80,25 @@ the server to tool calls, which is why the key is injected per call.
 Adding a platform: write an adapter returning `ProviderData`, register it in
 `src/lib/providers/index.ts`, and extend `ProviderId`.
 
+### Slack alerts
+
+`src/lib/alerts/`. Env: `SLACK_WEBHOOK_URL` (secret), `ALERTS_WEBHOOK_SECRET`,
+`CRON_SECRET`.
+
+- **Daily summary** (`/api/alerts/daily`, Vercel Cron 13:00 UTC, GET with
+  `Bearer $CRON_SECRET`; admins can POST, `{preview: true}` returns it without
+  posting). Yesterday (UTC) per client: sent, untouched leads (active
+  campaigns), positive, out-of-office (Instantly `reply_count_automatic`,
+  Smartlead "Out Of Office" category), bounces; warnings in `THRESHOLDS`.
+  Smartlead's account list reports `campaign_count = 0` for every mailbox -
+  sending mailboxes come from `get_campaign_email_accounts` per active campaign.
+- **Positive replies in real time**: platform webhooks call
+  `/api/webhooks/{instantly|smartlead|heyreach}?client=&token=`, token = HMAC of
+  provider:client under `ALERTS_WEBHOOK_SECRET`. Registered by the admin
+  "Connect positive-reply alerts" button (`/api/alerts/setup`), which must run
+  from the live site (platforms can't reach localhost) and is idempotent by
+  webhook name.
+
 ### Auth Model
 
 Two roles validated against env vars only — no database:
