@@ -1787,6 +1787,8 @@ function AdminOverview({ overview, onOpenClient }: { overview: OverviewData; onO
         <DailyActivity daily={overview.daily} showTable={false} />
       </div>
 
+      <SlackAlertsPanel />
+
       <Panel
         title="Clients"
         subtitle="Open a workspace to see its campaigns, LinkedIn and inboxes."
@@ -1810,6 +1812,80 @@ function AdminOverview({ overview, onOpenClient }: { overview: OverviewData; onO
         )}
       </Panel>
     </div>
+  )
+}
+
+/** Admin controls for Slack: send the daily summary now, and connect real-time positive-reply alerts. */
+function SlackAlertsPanel() {
+  const [busy, setBusy] = useState<'' | 'summary' | 'connect'>('')
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null)
+
+  async function run(kind: 'summary' | 'connect') {
+    setBusy(kind)
+    setResult(null)
+    try {
+      const res = await fetch(kind === 'summary' ? '/api/alerts/daily' : '/api/alerts/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      })
+      const j = await res.json()
+      if (!res.ok) throw new Error(j.error || 'Failed')
+      if (kind === 'summary') {
+        setResult({ ok: true, text: `Daily summary posted to Slack for ${j.reports?.length ?? 0} clients.` })
+      } else {
+        const rows = (j.results ?? []) as { client: string; platform: string; created: string[]; existing: string[]; error?: string }[]
+        const failed = rows.filter(r => r.error)
+        setResult({
+          ok: failed.length === 0,
+          text:
+            rows
+              .map(r => `${r.client} (${r.platform}): ${r.error ? `failed: ${r.error}` : r.created.length ? 'connected' : 'already connected'}`)
+              .join(' · ') || 'No clients to connect.',
+        })
+      }
+    } catch (e) {
+      setResult({ ok: false, text: e instanceof Error ? e.message : 'Failed' })
+    } finally {
+      setBusy('')
+    }
+  }
+
+  return (
+    <Panel
+      title="Slack alerts"
+      subtitle="Daily summary every day at 13:00 UTC, and every positive reply the moment it happens."
+      className="mb-5"
+      right={
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={() => run('connect')}
+            disabled={Boolean(busy)}
+            className="press text-[12.5px] font-medium px-3.5 py-2 rounded-full border disabled:opacity-60"
+            style={{ borderColor: 'var(--line-strong)', color: 'var(--ink)' }}>
+            {busy === 'connect' ? 'Connecting…' : 'Connect positive-reply alerts'}
+          </button>
+          <button
+            onClick={() => run('summary')}
+            disabled={Boolean(busy)}
+            className="btn-orange press text-[12.5px] font-medium px-3.5 py-2 rounded-full disabled:opacity-60">
+            {busy === 'summary' ? 'Sending…' : 'Send daily summary now'}
+          </button>
+        </div>
+      }>
+      {result ? (
+        <div
+          className="text-[12.5px] px-3 py-2 rounded-lg"
+          style={result.ok ? { background: 'var(--green-wash)', color: 'var(--green-ink)' } : { background: 'var(--red-wash)', color: 'var(--red-ink)' }}>
+          {result.text}
+        </div>
+      ) : (
+        <div className="text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
+          Summary: emails sent, untouched leads, positive replies, out-of-office replies and bounces per client, with warnings for
+          mailboxes under 80%, high bounce rates, low leads and sending domains with no reply in 3 weeks.
+        </div>
+      )}
+    </Panel>
   )
 }
 
