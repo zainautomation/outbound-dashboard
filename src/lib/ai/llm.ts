@@ -102,7 +102,11 @@ function stripThinking(text: string): string {
   return text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
 }
 
+/** Models that reason before answering (gpt-oss, Qwen 3, DeepSeek R1). */
+const REASONING_MODEL = /gpt-oss|qwen3|deepseek-r1|reason/i
+
 async function callProvider(p: ProviderConfig, opts: ChatOptions): Promise<ChatResult> {
+  const reasoning = REASONING_MODEL.test(p.model)
   let res: Response
   try {
     res = await fetch(`${p.baseUrl}/chat/completions`, {
@@ -115,7 +119,10 @@ async function callProvider(p: ProviderConfig, opts: ChatOptions): Promise<ChatR
         model: p.model,
         messages: opts.messages,
         temperature: opts.temperature ?? 0.3,
-        max_tokens: opts.maxTokens ?? 800,
+        // Reasoning models spend tokens thinking before they answer: keep the
+        // thinking short and leave room for it, or the answer comes back empty.
+        max_tokens: (opts.maxTokens ?? 800) + (reasoning ? 1500 : 0),
+        ...(reasoning && p.id !== 'ollama' ? { reasoning_effort: 'low' } : {}),
         ...(opts.json ? { response_format: { type: 'json_object' } } : {}),
       }),
       signal: AbortSignal.timeout(opts.timeoutMs ?? (p.local ? 120_000 : 30_000)),
