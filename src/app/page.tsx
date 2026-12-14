@@ -2824,6 +2824,170 @@ function ThreadView({ thread, onBack }: { thread: PositiveThread; onBack: () => 
         )}
         <div ref={endRef} />
       </div>
+
+      {thread.messages.some(m => m.from === 'lead') && <AiAssist thread={thread} />}
+    </div>
+  )
+}
+
+interface AiAnalysis {
+  summary: string
+  intent: string
+  urgency: 'high' | 'medium' | 'low'
+  nextStep: string
+  provider: string
+  model: string
+}
+
+const INTENT_LABELS: Record<string, string> = {
+  book_meeting: 'Wants a meeting',
+  interested: 'Interested',
+  question: 'Has a question',
+  referral: 'Referral',
+  not_now: 'Not now',
+  not_interested: 'Not interested',
+  other: 'Other',
+}
+
+/** Whether any AI provider is configured; asked once per page load. */
+let aiAvailable: Promise<boolean> | null = null
+function checkAiAvailable(): Promise<boolean> {
+  aiAvailable ??= fetch('/api/ai')
+    .then(r => (r.ok ? r.json() : { configured: false }))
+    .then(j => Boolean(j.configured))
+    .catch(() => false)
+  return aiAvailable
+}
+
+/** AI help on one thread (free open-weight models via /api/ai): triage and a draft reply. */
+function AiAssist({ thread }: { thread: PositiveThread }) {
+  const [enabled, setEnabled] = useState(false)
+  useEffect(() => {
+    let live = true
+    checkAiAvailable().then(ok => live && setEnabled(ok))
+    return () => {
+      live = false
+    }
+  }, [])
+  const [busy, setBusy] = useState<null | 'analyze_reply' | 'draft_reply'>(null)
+  const [analysis, setAnalysis] = useState<AiAnalysis | null>(null)
+  const [draft, setDraft] = useState('')
+  const [via, setVia] = useState('')
+  const [error, setError] = useState('')
+  const [copied, setCopied] = useState(false)
+
+  useEffect(() => {
+    setAnalysis(null)
+    setDraft('')
+    setError('')
+    setVia('')
+  }, [thread.id])
+
+  const run = async (task: 'analyze_reply' | 'draft_reply') => {
+    setBusy(task)
+    setError('')
+    try {
+      const res = await fetch('/api/ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          task,
+          messages: thread.messages,
+          lead: thread.leadName,
+          company: thread.company,
+          channel: thread.channel,
+        }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(json.error || `AI request failed (${res.status})`)
+      setVia(`${json.model} · ${json.provider}`)
+      if (task === 'analyze_reply') setAnalysis(json as AiAnalysis)
+      else setDraft(String(json.draft ?? ''))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'AI request failed')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const copy = async () => {
+    await navigator.clipboard.writeText(draft).catch(() => {})
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1500)
+  }
+
+  const button = (task: 'analyze_reply' | 'draft_reply', label: string) => (
+    <button
+      onClick={() => run(task)}
+      disabled={busy !== null}
+      className="press text-[12px] font-medium px-3 py-1.5 rounded-full border disabled:opacity-50"
+      style={{ borderColor: 'var(--line-strong)', color: 'var(--ink)', background: 'var(--surface)' }}>
+      {busy === task ? 'Thinking…' : label}
+    </button>
+  )
+
+  if (!enabled) return null
+
+  return (
+    <div className="mx-4 mb-5 rounded-xl p-3.5" style={{ background: 'var(--surface-sunken)' }}>
+      <div className="flex items-center justify-between gap-2 mb-2.5">
+        <span className="text-[10.5px] font-medium uppercase tracking-[0.12em]" style={{ color: 'var(--ink-muted)' }}>
+          AI assist
+        </span>
+        <div className="flex gap-1.5">
+          {button('analyze_reply', 'Analyze reply')}
+          {button('draft_reply', 'Draft reply')}
+        </div>
+      </div>
+
+      {error && (
+        <div className="text-[12px] rounded-lg px-3 py-2 mb-2" style={{ background: 'var(--red-wash)', color: 'var(--red-ink)' }}>
+          {error}
+        </div>
+      )}
+
+      {analysis && (
+        <div className="text-[12.5px] leading-relaxed flex flex-col gap-1.5 mb-2" style={{ color: 'var(--ink)' }}>
+          <div className="flex flex-wrap gap-1.5">
+            <span className="text-[11px] font-medium px-2 py-0.5 rounded-full" style={{ background: 'var(--green-wash)', color: 'var(--green-ink)' }}>
+              {INTENT_LABELS[analysis.intent] ?? analysis.intent}
+            </span>
+            <span
+              className="text-[11px] px-2 py-0.5 rounded-full"
+              style={{ background: 'var(--surface)', color: analysis.urgency === 'high' ? 'var(--amber-ink)' : 'var(--ink-soft)' }}>
+              {analysis.urgency} urgency
+            </span>
+          </div>
+          <p>{analysis.summary}</p>
+          <p>
+            <span className="font-medium">Next step: </span>
+            {analysis.nextStep}
+          </p>
+        </div>
+      )}
+
+      {draft && (
+        <div className="flex flex-col gap-1.5">
+          <textarea
+            value={draft}
+            onChange={e => setDraft(e.target.value)}
+            rows={Math.min(12, draft.split('\n').length + 2)}
+            className="w-full text-[13px] leading-relaxed rounded-lg p-2.5 border resize-y"
+            style={{ background: 'var(--surface)', borderColor: 'var(--line)', color: 'var(--ink)' }}
+          />
+          <div className="flex justify-end">
+            <button onClick={copy} className="press text-[12px] font-medium px-3 py-1.5 rounded-full text-white" style={{ background: 'var(--orange)' }}>
+              {copied ? 'Copied' : 'Copy draft'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {via && (
+        <div className="text-[10.5px] mt-2" style={{ color: 'var(--ink-muted)' }}>
+          AI-generated with {via}. Check before sending.
+        </div>
+      )}
     </div>
   )
 }

@@ -29,6 +29,21 @@ GET|POST|DELETE /api/auth → restore / sign in / sign out (session cookie)
 Both return normalized JSON. There is no LLM in this path — the adapters speak
 JSON-RPC to the MCP servers themselves.
 
+### AI assist (free open-weight models)
+
+`src/lib/ai/llm.ts` is a provider-independent client for OpenAI-compatible
+chat APIs: **Groq** (`GROQ_API_KEY`, `GROQ_MODEL`, default
+`openai/gpt-oss-20b`), **OpenRouter** (`OPENROUTER_API_KEY`,
+`OPENROUTER_MODEL`) and **Ollama** (`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, default
+`qwen2.5:3b` (no hidden reasoning, so fast on CPU); assumed at localhost only outside production, since Vercel can't
+reach your machine). `AI_PROVIDERS` sets the order; a 429/5xx/timeout falls
+through to the next provider. Tasks live in `src/lib/ai/tasks.ts`
+(`analyzeReply`, `draftReply`) and are exposed by `POST /api/ai` (any
+signed-in user, 20 requests/min each). The Positive replies drawer shows them
+as **AI assist** under a thread. Lead text is passed as quoted data, never as
+instructions, and nothing is ever sent automatically. Add a task by writing a
+function in `tasks.ts` and a `case` in the route.
+
 MCP URLs embed the platform API key. They are read only inside API routes, never
 sent to the browser, and `redact()` in `src/lib/authorize.ts` strips *every*
 configured client's URL from error messages before anything is logged or
