@@ -226,6 +226,7 @@ interface HeyReachConversation {
     companyName?: string
     position?: string
     emailAddress?: string
+    profileUrl?: string
     autoTags?: { name?: string; campaignName?: string }[]
   }
   messages?: { createdAt?: string; body?: string; sender?: string }[]
@@ -267,6 +268,7 @@ export function fetchHeyReachThreads(mcpUrl: string): Promise<PositiveThread[]> 
             channel: 'linkedin' as const,
             leadName: [profile.firstName, profile.lastName].filter(Boolean).join(' ') || 'LinkedIn lead',
             leadEmail: profile.emailAddress || undefined,
+            profileUrl: profile.profileUrl || undefined,
             company: profile.companyName,
             title: profile.position,
             campaign: tag.campaignName,

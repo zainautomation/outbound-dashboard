@@ -75,6 +75,8 @@ export interface PositiveEvent {
   campaign?: string
   label: string
   channel: 'email' | 'linkedin'
+  /** LinkedIn profile URL, the stable id of a LinkedIn lead. */
+  profileUrl?: string
   reply?: string
 }
 
@@ -148,6 +150,7 @@ export function parsePositive(provider: WebhookProvider, body: Json): PositiveEv
     campaign,
     label: 'Interested',
     channel: 'linkedin',
+    profileUrl: pick(body, ['profile_url', 'profileUrl', 'linkedin_profile_url', 'linkedInProfileUrl']),
     reply: reply?.trim(),
   }
 }
@@ -160,15 +163,30 @@ export const ANNOUNCED_TTL_SECONDS = 180 * 24 * 60 * 60
 /**
  * The store key for one lead. Shared by the webhook route and the safety-net
  * sync, so whichever sees the lead first posts it and the other skips it.
- * Email leads are keyed by address; LinkedIn leads by name, the one field
- * both HeyReach's webhook and its conversation list carry.
+ * Email leads are keyed by address; LinkedIn leads by their profile
+ * (linkedin.com/in/<slug>), falling back to the name only when neither side
+ * carries a profile URL.
  */
-export function announcedKey(clientId: string, ev: Pick<PositiveEvent, 'channel' | 'email' | 'lead'>): string {
+export function announcedKey(clientId: string, ev: Pick<PositiveEvent, 'channel' | 'email' | 'lead' | 'profileUrl'>): string {
+  const slug = linkedinSlug(ev.profileUrl)
   const id =
     ev.channel === 'email' && ev.email
       ? ev.email.trim().toLowerCase()
-      : ev.lead.trim().toLowerCase().replace(/\s+/g, ' ')
+      : slug
+        ? `in/${slug}`
+        : ev.lead.trim().toLowerCase().replace(/\s+/g, ' ')
   return `pos:${clientId}:${ev.channel}:${id}`
+}
+
+/** "https://www.linkedin.com/in/Jane-Doe-123/?x=1" → "jane-doe-123". */
+export function linkedinSlug(url: string | undefined): string | undefined {
+  const m = url?.match(/linkedin\.com\/in\/([^/?#]+)/i)
+  if (!m) return undefined
+  try {
+    return decodeURIComponent(m[1]).toLowerCase()
+  } catch {
+    return m[1].toLowerCase()
+  }
 }
 
 /* ── Slack message ───────────────────────────────────────────────────────── */

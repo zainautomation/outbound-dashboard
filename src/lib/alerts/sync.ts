@@ -40,6 +40,7 @@ function toEvent(t: PositiveThread): PositiveEvent {
     campaign: t.campaign,
     label: t.label,
     channel: t.channel,
+    profileUrl: t.profileUrl,
     reply: lastLead?.body,
   }
 }
@@ -107,15 +108,16 @@ async function syncClient(client: Client, origin: string): Promise<SyncReport> {
 }
 
 /**
- * Runs the safety net for every client. Also (re)registers each client's
- * webhooks, which is idempotent: a client added since the last "Connect"
- * gets its webhooks, and Smartlead's positive-category list is kept current.
+ * Runs the safety net for every client. With `register`, also (re)registers
+ * each client's webhooks, which is idempotent: a client added since the last
+ * "Connect" gets its webhooks, and Smartlead's positive-category list is kept
+ * current. The daily Vercel cron registers; the frequent runs only post.
  */
-export async function syncPositiveReplies(origin: string): Promise<SyncReport[]> {
+export async function syncPositiveReplies(origin: string, register = false): Promise<SyncReport[]> {
   if (!storeConfigured()) {
     throw new Error('Redis is not configured (KV_REST_API_URL / KV_REST_API_TOKEN): the positive-reply safety net needs it')
   }
-  const canRegister = Boolean(process.env.ALERTS_WEBHOOK_SECRET?.trim()) && !/localhost|127\.0\.0\.1/.test(origin)
+  const canRegister = register && Boolean(process.env.ALERTS_WEBHOOK_SECRET?.trim()) && !/localhost|127\.0\.0\.1/.test(origin)
 
   const reports: SyncReport[] = []
   // One client at a time keeps Slack under its one-message-per-second limit.

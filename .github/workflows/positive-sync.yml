@@ -1,0 +1,39 @@
+# Safety net for real-time positive-reply alerts: every 30 minutes, ask the
+# live app to post any positive reply the platform webhooks missed.
+# Vercel's Hobby plan only allows daily crons, so GitHub schedules this one.
+# Needs the repository secret CRON_SECRET (same value as on Vercel).
+name: Positive-reply safety net
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: positive-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Run positive-reply sync
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          APP_URL: https://outbound-dashboard-neon.vercel.app
+        run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::warning::Skipped: add the CRON_SECRET repository secret (same value as on Vercel)."
+            exit 0
+          fi
+          status=$(curl -sS -o response.json -w '%{http_code}' --max-time 300 \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            "$APP_URL/api/alerts/positive-sync")
+          echo "HTTP $status"
+          head -c 2000 response.json; echo
+          if [ "$status" = "503" ]; then
+            echo "::warning::Skipped: the app reports it is not configured yet (see response above)."
+            exit 0
+          fi
+          test "$status" = "200"
