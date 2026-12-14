@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { redact } from '@/lib/authorize'
 import { slackConfigured } from '@/lib/alerts/slack'
+import { storeConfigured } from '@/lib/alerts/store'
 import { syncPositiveReplies } from '@/lib/alerts/sync'
 import { readSession } from '@/lib/session'
 
@@ -15,8 +16,15 @@ function origin(req: NextRequest): string {
 
 async function run(req: NextRequest) {
   if (!slackConfigured()) return NextResponse.json({ error: 'SLACK_WEBHOOK_URL is not set' }, { status: 503 })
+  if (!storeConfigured()) {
+    return NextResponse.json(
+      { error: 'Redis is not configured (KV_REST_API_URL / KV_REST_API_TOKEN): add Upstash Redis in Vercel → Storage' },
+      { status: 503 },
+    )
+  }
   try {
-    const reports = await syncPositiveReplies(origin(req))
+    const register = req.nextUrl.searchParams.get('register') === '1'
+    const reports = await syncPositiveReplies(origin(req), register)
     return NextResponse.json({ ok: true, reports })
   } catch (err) {
     const message = redact(err instanceof Error ? err.message : 'Positive-reply sync failed')
@@ -25,7 +33,12 @@ async function run(req: NextRequest) {
   }
 }
 
-/** GET: the cron (`Authorization: Bearer $CRON_SECRET`). Posts positive replies the webhooks missed. */
+/**
+ * GET: the schedulers (`Authorization: Bearer $CRON_SECRET`). Posts positive
+ * replies the webhooks missed; `?register=1` (daily Vercel cron) also
+ * re-registers webhooks. GitHub Actions calls it every 30 minutes, since the
+ * Vercel Hobby plan allows only daily crons.
+ */
 export async function GET(req: NextRequest) {
   const secret = process.env.CRON_SECRET?.trim()
   if (!secret || req.headers.get('authorization') !== `Bearer ${secret}`) {

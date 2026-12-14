@@ -102,14 +102,17 @@ Adding a platform: write an adapter returning `ProviderData`, register it in
   Smartlead's webhook category list is re-synced to the current positive
   categories on every registration (`update_webhook`).
 - **One message per lead**: `announcedKey()` (client + channel + lead email, or
-  name for LinkedIn) is claimed in `src/lib/alerts/store.ts` before posting and
+  the linkedin.com/in/ slug for LinkedIn, name only as a last resort) is claimed in `src/lib/alerts/store.ts` before posting and
   released if Slack fails, so the platform retry can post it. The store is
   Upstash Redis over REST (`KV_REST_API_URL` / `KV_REST_API_TOKEN`) and falls
   back to process memory without it.
-- **Safety net** (`/api/alerts/positive-sync`, cron 12:30 UTC, same auth as the
+- **Safety net** (`/api/alerts/positive-sync`, same `CRON_SECRET` auth as the
   daily summary): reads each workspace's positive threads and posts any lead not
-  yet announced; also re-registers every client's webhooks (new clients, new
-  Smartlead categories). **Requires Redis** — it refuses to run without it. The
+  yet announced. Run every 30 min by GitHub Actions
+  (`.github/workflows/positive-sync.yml`, repo secret `CRON_SECRET`) because
+  Vercel Hobby only allows daily crons; the daily Vercel cron calls it with
+  `?register=1`, which also re-registers every client's webhooks (new clients,
+  new Smartlead categories). **Requires Redis** — it refuses to run without it. The
   first run per workspace only records existing replies (no flood); replies
   older than 7 days are recorded, never posted. `APP_URL` overrides the origin
   used for webhook URLs and Slack links. `postToSlack()` retries 429/5xx.

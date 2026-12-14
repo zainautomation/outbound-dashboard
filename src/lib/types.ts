@@ -197,6 +197,8 @@ export interface PositiveThread {
   channel: 'email' | 'linkedin'
   leadName: string
   leadEmail?: string
+  /** LinkedIn profile URL (LinkedIn threads). */
+  profileUrl?: string
   company?: string
   title?: string
   campaign?: string

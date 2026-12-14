@@ -1,6 +1,6 @@
 {
   "crons": [
-    { "path": "/api/alerts/positive-sync", "schedule": "30 12 * * *" },
+    { "path": "/api/alerts/positive-sync?register=1", "schedule": "30 12 * * *" },
     { "path": "/api/alerts/daily", "schedule": "0 13 * * *" }
   ]
 }
