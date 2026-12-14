@@ -39,9 +39,12 @@ export async function analyzeReply(input: {
   messages: ThreadMessage[]
   lead?: string
   company?: string
+  /** Per-provider limit, for callers that must not wait long (Slack alerts). */
+  timeoutMs?: number
 }): Promise<ReplyAnalysis & { provider: AiProvider; model: string }> {
   const { data, provider, model } = await chatJson<Partial<ReplyAnalysis>>({
     maxTokens: 400,
+    timeoutMs: input.timeoutMs,
     temperature: 0.1,
     messages: [
       {
