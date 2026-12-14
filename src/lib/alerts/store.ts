@@ -71,3 +71,25 @@ export async function markAll(keys: string[], ttlSeconds: number): Promise<void>
   const until = Date.now() + ttlSeconds * 1000
   for (const k of keys) MEMORY.set(k, until)
 }
+
+/** Stores a small JSON value (alert health records). Memory fallback without Redis. */
+export async function setJson(key: string, value: unknown, ttlSeconds: number): Promise<void> {
+  const raw = JSON.stringify(value)
+  if (storeConfigured()) {
+    await redis('', ['SET', key, raw, 'EX', ttlSeconds])
+    return
+  }
+  JSON_MEMORY.set(key, raw)
+}
+
+export async function getJson<T>(key: string): Promise<T | null> {
+  const raw = storeConfigured() ? (await redis<{ result: string | null }>('', ['GET', key])).result : JSON_MEMORY.get(key)
+  if (!raw) return null
+  try {
+    return JSON.parse(raw) as T
+  } catch {
+    return null
+  }
+}
+
+const JSON_MEMORY = new Map<string, string>()

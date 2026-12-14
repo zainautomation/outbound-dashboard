@@ -8,6 +8,8 @@
  *    stays open; the server replies with a POST endpoint, and every response
  *    arrives back on that one stream, matched by JSON-RPC id.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 export type Transport = 'http' | 'sse'
 
 const PROTOCOL_VERSION = '2024-11-05'
@@ -54,6 +56,20 @@ function unwrap(result: any, tool: string): string {
 const HTTP_TIMEOUT_MS = 20_000
 
 /**
+ * Background jobs (the safety-net sync) can wait longer than a page load:
+ * Instantly sometimes takes ~35s per call, even to answer "402 Payment
+ * Required", and that answer must surface instead of a timeout. Inside the
+ * scope, a timed-out call is not retried (it already waited long enough).
+ */
+const longScope = new AsyncLocalStorage<number>()
+
+export function withMcpTimeout<T>(ms: number, fn: () => Promise<T>): Promise<T> {
+  return longScope.run(ms, fn)
+}
+
+const httpTimeout = () => longScope.getStore() ?? HTTP_TIMEOUT_MS
+
+/**
  * Streamable HTTP. Never require an `mcp-session-id`: Instantly's server
  * dropped sessions in v2.0.0 (Nov 2026) and HeyReach never had them — demanding
  * one broke every Instantly sync. Echo it back only when a server sends one.
@@ -62,7 +78,7 @@ async function openHttpSession(url: string): Promise<McpSession> {
   const res = await fetch(url, {
     method: 'POST',
     headers: SSE_HEADERS,
-    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    signal: AbortSignal.timeout(httpTimeout()),
     body: JSON.stringify({
       jsonrpc: '2.0',
       id: 1,
@@ -83,7 +99,7 @@ async function openHttpSession(url: string): Promise<McpSession> {
       const toolRes = await fetch(url, {
         method: 'POST',
         headers,
-        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+        signal: AbortSignal.timeout(httpTimeout()),
         body: JSON.stringify({
           jsonrpc: '2.0',
           id,
@@ -177,7 +193,7 @@ async function openSseSession(url: string): Promise<McpSession> {
         pending.set(id, { resolve, reject })
         setTimeout(() => {
           if (pending.delete(id)) reject(new Error(`Timed out waiting for tool ${tool}`))
-        }, SSE_TIMEOUT_MS)
+        }, Math.max(SSE_TIMEOUT_MS, longScope.getStore() ?? 0))
       })
 
       await post({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: tool, arguments: args } })
@@ -209,6 +225,7 @@ function withRetry(session: McpSession): McpSession {
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err)
           if (attempt >= RETRY_DELAYS_MS.length || !TRANSIENT.test(message)) throw err
+          if (longScope.getStore() !== undefined && /timed? ?out|timeout|aborted/i.test(message)) throw err
           await sleep(RETRY_DELAYS_MS[attempt] + Math.random() * 400)
         }
       }

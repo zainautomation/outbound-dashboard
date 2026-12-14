@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { redact } from '@/lib/authorize'
 import { getClients } from '@/lib/clients'
+import { recordRegister } from '@/lib/alerts/health'
 import { registerClientWebhooks } from '@/lib/alerts/register'
 import { postToSlack, section, slackConfigured } from '@/lib/alerts/slack'
 import { readSession } from '@/lib/session'
@@ -25,6 +26,7 @@ export async function POST(req: NextRequest) {
 
   const results = (await Promise.all(getClients().map(c => registerClientWebhooks(c, origin)))).flat()
   const clean = results.map(r => ({ ...r, error: r.error ? redact(r.error) : undefined }))
+  await recordRegister(clean)
 
   if (slackConfigured()) {
     const ok = clean.filter(r => !r.error).map(r => `${r.client} (${r.platform})`)

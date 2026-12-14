@@ -1,9 +1,12 @@
 import { redact } from '../authorize'
 import { getClients, type Client } from '../clients'
 import { fetchProviderData } from '../providers'
+import { withMcpTimeout } from '../providers/mcp'
 import { fetchHeyReachThreads, fetchInstantlyThreads, fetchSmartleadThreads } from '../providers/replies'
 import type { PositiveThread } from '../types'
-import { ANNOUNCED_TTL_SECONDS, announcedKey, positiveMessage, type PositiveEvent } from './positive'
+import { summarizeForSlack } from './ai-summary'
+import { recordRegister, recordSync } from './health'
+import { ANNOUNCED_TTL_SECONDS, PLAN_LAPSED, announcedKey, planLapsedMessage, positiveMessage, type PositiveEvent } from './positive'
 import { registerClientWebhooks, type RegisterResult } from './register'
 import { postToSlack } from './slack'
 import { claim, exists, markAll, release, storeConfigured } from './store'
@@ -21,13 +24,32 @@ import { claim, exists, markAll, release, storeConfigured } from './store'
 /** Replies older than this are recorded silently instead of posted. */
 const RECENT_MS = 7 * 24 * 60 * 60_000
 const BASELINE_TTL_SECONDS = 5 * 365 * 24 * 60 * 60
+/** Per MCP call in this background job (Instantly can take ~35s per call). */
+const MCP_TIMEOUT_MS = 60_000
+/** Reading every workspace, in parallel; leaves room to post and register within 300s. */
+const FETCH_DEADLINE_MS = 150_000
+const REGISTER_DEADLINE_MS = 80_000
+/** A lapsed plan is reported at most once per client and source in this window. */
+const PLAN_WARNING_TTL_SECONDS = 20 * 60 * 60
 
 export interface SyncReport {
   client: string
   posted: number
   baselined: number
   errors: string[]
+  /** Sources whose platform refused calls for billing reasons. */
+  planLapsed?: string[]
   webhooks?: RegisterResult[]
+}
+
+function deadline<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return Promise.race([
+    p,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${what}: gave up after ${Math.round(ms / 1000)}s`)), ms)
+    }),
+  ]).finally(() => clearTimeout(timer))
 }
 
 function toEvent(t: PositiveThread): PositiveEvent {
@@ -58,22 +80,42 @@ function sources(client: Client): { name: string; threads: Promise<PositiveThrea
       : fetchProviderData('instantly', client.mcpUrl).then(data =>
           fetchInstantlyThreads(client.mcpUrl, new Map(data.campaigns.map(c => [c.id, c.name]))),
         )
-  return [
+  const all = [
     { name: 'email', threads: email },
     ...(client.linkedinMcpUrl ? [{ name: 'linkedin', threads: fetchHeyReachThreads(client.linkedinMcpUrl) }] : []),
   ]
+  for (const s of all) s.threads.catch(() => {}) // awaited later; avoid unhandled rejections meanwhile
+  return all.map(s => ({ ...s, threads: deadline(s.threads, FETCH_DEADLINE_MS, 'reading replies') }))
 }
 
-async function syncClient(client: Client, origin: string): Promise<SyncReport> {
+async function warnPlanLapsed(client: Client, source: string, error: string, dashboardUrl: string): Promise<void> {
+  const day = new Date().toISOString().slice(0, 10)
+  const key = `warn:plan:${client.id}:${source}:${day}`
+  if (!(await claim(key, PLAN_WARNING_TTL_SECONDS).catch(() => false))) return
+  await postToSlack(planLapsedMessage(client.name, source, error, dashboardUrl)).catch(async () => {
+    await release(key).catch(() => {})
+  })
+}
+
+async function syncClient(
+  client: Client,
+  origin: string,
+  fetched: { name: string; threads: Promise<PositiveThread[]> }[],
+): Promise<SyncReport> {
   const report: SyncReport = { client: client.name, posted: 0, baselined: 0, errors: [] }
   const dashboardUrl = `${origin}/#/${encodeURIComponent(client.id)}/overview`
 
-  for (const source of sources(client)) {
+  for (const source of fetched) {
     let threads: PositiveThread[]
     try {
       threads = await source.threads
     } catch (err) {
-      report.errors.push(`${source.name}: ${redact(err instanceof Error ? err.message : 'failed')}`)
+      const message = redact(err instanceof Error ? err.message : 'failed')
+      report.errors.push(`${source.name}: ${message}`)
+      if (PLAN_LAPSED.test(message)) {
+        report.planLapsed = [...(report.planLapsed ?? []), source.name]
+        await warnPlanLapsed(client, source.name, message, dashboardUrl)
+      }
       continue
     }
     const keyed = threads.map(t => ({ thread: t, event: toEvent(t), key: '' }))
@@ -92,7 +134,8 @@ async function syncClient(client: Client, origin: string): Promise<SyncReport> {
     for (const k of keyed.filter(k => isRecent(k.thread.lastAt))) {
       if (!(await claim(k.key, ANNOUNCED_TTL_SECONDS))) continue
       try {
-        await postToSlack(positiveMessage(k.event, client.name, dashboardUrl))
+        const ai = await summarizeForSlack(k.event)
+        await postToSlack(positiveMessage(k.event, client.name, dashboardUrl, ai))
         report.posted++
       } catch (err) {
         await release(k.key).catch(() => {})
@@ -112,29 +155,51 @@ async function syncClient(client: Client, origin: string): Promise<SyncReport> {
  * each client's webhooks, which is idempotent: a client added since the last
  * "Connect" gets its webhooks, and Smartlead's positive-category list is kept
  * current. The daily Vercel cron registers; the frequent runs only post.
+ *
+ * Workspaces are read in parallel (Instantly is slow), then handled one at a
+ * time so Slack stays under its one-message-per-second limit. The result is
+ * stored for the admin alert-health panel.
  */
 export async function syncPositiveReplies(origin: string, register = false): Promise<SyncReport[]> {
   if (!storeConfigured()) {
     throw new Error('Redis is not configured (KV_REST_API_URL / KV_REST_API_TOKEN): the positive-reply safety net needs it')
   }
   const canRegister = register && Boolean(process.env.ALERTS_WEBHOOK_SECRET?.trim()) && !/localhost|127\.0\.0\.1/.test(origin)
+  const started = Date.now()
 
-  const reports: SyncReport[] = []
-  // One client at a time keeps Slack under its one-message-per-second limit.
-  for (const client of getClients()) {
-    const report: SyncReport = await syncClient(client, origin).catch((err): SyncReport => ({
-      client: client.name,
-      posted: 0,
-      baselined: 0,
-      errors: [redact(err instanceof Error ? err.message : 'failed')],
-    }))
-    if (canRegister) {
-      report.webhooks = (await registerClientWebhooks(client, origin)).map(r => ({
-        ...r,
-        error: r.error ? redact(r.error) : undefined,
-      }))
+  return withMcpTimeout(MCP_TIMEOUT_MS, async () => {
+    const clients = getClients()
+    const fetched = clients.map(client => sources(client))
+
+    const reports: SyncReport[] = []
+    for (const [i, client] of clients.entries()) {
+      reports.push(
+        await syncClient(client, origin, fetched[i]).catch((err): SyncReport => ({
+          client: client.name,
+          posted: 0,
+          baselined: 0,
+          errors: [redact(err instanceof Error ? err.message : 'failed')],
+        })),
+      )
     }
-    reports.push(report)
-  }
-  return reports
+
+    if (canRegister) {
+      const all: RegisterResult[] = []
+      await Promise.all(
+        clients.map(async (client, i) => {
+          const results = await deadline(registerClientWebhooks(client, origin), REGISTER_DEADLINE_MS, 'registering webhooks').catch(
+            (err): RegisterResult[] => [
+              { client: client.name, platform: client.provider, created: [], existing: [], error: err instanceof Error ? err.message : 'failed' },
+            ],
+          )
+          reports[i].webhooks = results.map(r => ({ ...r, error: r.error ? redact(r.error) : undefined }))
+          all.push(...reports[i].webhooks!)
+        }),
+      )
+      await recordRegister(all)
+    }
+
+    await recordSync({ at: new Date().toISOString(), durationMs: Date.now() - started, reports })
+    return reports
+  })
 }

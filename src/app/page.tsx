@@ -1885,7 +1885,165 @@ function SlackAlertsPanel() {
           mailboxes under 80%, high bounce rates, low leads and sending domains with no reply in 3 weeks.
         </div>
       )}
+      <AlertHealth refreshKey={result} />
     </Panel>
+  )
+}
+
+interface AlertHealthData {
+  configured: { slack: boolean; store: boolean; webhookSecret: boolean; cronSecret: boolean; aiSummary: boolean; aiModel: string | null }
+  clients: { id: string; name: string; provider: string; linkedin: boolean }[]
+  sync: {
+    at: string
+    durationMs: number
+    reports: { client: string; posted: number; baselined: number; errors: string[]; planLapsed?: string[] }[]
+  } | null
+  register: { at: string; results: { client: string; platform: string; created: string[]; existing: string[]; error?: string }[] } | null
+}
+
+function HealthDot({ tone }: { tone: 'ok' | 'warn' | 'bad' | 'off' }) {
+  const color = { ok: 'var(--green-bright)', warn: 'var(--amber-ink)', bad: 'var(--red-ink)', off: 'var(--line-strong)' }[tone]
+  return <span className="inline-block w-2 h-2 rounded-full shrink-0" style={{ background: color }} />
+}
+
+/** Alert pipeline health: setup checks, last safety-net run and webhook status per client. */
+function AlertHealth({ refreshKey }: { refreshKey: unknown }) {
+  const [data, setData] = useState<AlertHealthData | null>(null)
+  const [error, setError] = useState('')
+  const [checking, setChecking] = useState(false)
+
+  const load = useCallback(async () => {
+    try {
+      const res = await fetch('/api/alerts/health', { cache: 'no-store' })
+      const j = await res.json()
+      if (!res.ok) throw new Error(j.error || 'Failed')
+      setData(j)
+      setError('')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed')
+    }
+  }, [])
+
+  useEffect(() => {
+    load()
+  }, [load, refreshKey])
+
+  async function checkNow() {
+    setChecking(true)
+    try {
+      const res = await fetch('/api/alerts/positive-sync', { method: 'POST' })
+      const j = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(j.error || 'Check failed')
+      setError('')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Check failed')
+    } finally {
+      setChecking(false)
+      load()
+    }
+  }
+
+  if (!data) {
+    return error ? (
+      <div className="mt-4 text-[12.5px]" style={{ color: 'var(--red-ink)' }}>
+        Alert health unavailable: {error}
+      </div>
+    ) : null
+  }
+
+  const c = data.configured
+  const checks: [string, boolean, string][] = [
+    ['Slack webhook', c.slack, 'SLACK_WEBHOOK_URL'],
+    ['Redis store', c.store, 'KV_REST_API_URL / TOKEN'],
+    ['Webhook secret', c.webhookSecret, 'ALERTS_WEBHOOK_SECRET'],
+    ['Scheduler secret', c.cronSecret, 'CRON_SECRET'],
+    ['AI triage in alerts', c.aiSummary, c.aiModel ?? 'GROQ_API_KEY'],
+  ]
+  const stale = data.sync ? Date.now() - Date.parse(data.sync.at) > 2 * 60 * 60_000 : true
+  const byClient = new Map((data.sync?.reports ?? []).map(r => [r.client, r]))
+  const hooks = new Map<string, { ok: number; failed: string[] }>()
+  for (const r of data.register?.results ?? []) {
+    const h = hooks.get(r.client) ?? { ok: 0, failed: [] }
+    if (r.error) h.failed.push(`${r.platform}: ${r.error}`)
+    else h.ok++
+    hooks.set(r.client, h)
+  }
+
+  return (
+    <div className="mt-4 pt-4 border-t" style={{ borderColor: 'var(--line)' }}>
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <div className="text-[11px] font-semibold uppercase tracking-[0.12em]" style={{ color: 'var(--ink-muted)' }}>
+          Alert health
+        </div>
+        <div className="flex items-center gap-3 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
+          <span className="flex items-center gap-1.5">
+            <HealthDot tone={!data.sync ? 'off' : stale ? 'warn' : 'ok'} />
+            {data.sync ? `Safety net ran ${timeAgo(data.sync.at)}` : 'Safety net has not run yet'}
+          </span>
+          <button onClick={checkNow} disabled={checking} className="press underline disabled:opacity-60" style={{ color: 'var(--ink)' }}>
+            {checking ? 'Checking… (up to 4 min)' : 'Check now'}
+          </button>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap gap-x-4 gap-y-1.5 mb-3">
+        {checks.map(([label, ok, hint]) => (
+          <span key={label} className="flex items-center gap-1.5 text-[12px]" style={{ color: 'var(--ink-soft)' }} title={hint}>
+            <HealthDot tone={ok ? 'ok' : label.startsWith('AI') ? 'off' : 'bad'} />
+            {label}
+          </span>
+        ))}
+      </div>
+
+      <div className="grid gap-2 sm:grid-cols-2">
+        {data.clients.map(cl => {
+          const r = byClient.get(cl.name)
+          const h = hooks.get(cl.name)
+          const lapsed = Boolean(r?.planLapsed?.length)
+          const tone = lapsed || (r && r.errors.length) || h?.failed.length ? (lapsed ? 'bad' : 'warn') : r ? 'ok' : 'off'
+          return (
+            <div key={cl.id} className="rounded-xl border px-3 py-2.5" style={{ borderColor: 'var(--line)', background: 'var(--surface-sunken)' }}>
+              <div className="flex items-center gap-2 text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
+                <HealthDot tone={tone} />
+                {cl.name}
+                <span className="text-[11px] font-normal" style={{ color: 'var(--ink-muted)' }}>
+                  {cl.provider}
+                  {cl.linkedin ? ' + LinkedIn' : ''}
+                </span>
+              </div>
+              <div className="mt-1 text-[12px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+                {lapsed ? (
+                  <div style={{ color: 'var(--red-ink)' }}>Plan not active ({r!.planLapsed!.join(', ')}): renew it to receive replies.</div>
+                ) : null}
+                {r ? (
+                  <div>
+                    Last run: {r.posted} posted{r.baselined ? `, ${r.baselined} recorded` : ''}
+                    {r.errors.length && !lapsed ? <span style={{ color: 'var(--amber-ink)' }}> · {r.errors.join(' · ')}</span> : null}
+                  </div>
+                ) : (
+                  <div>Not checked yet.</div>
+                )}
+                <div>
+                  Webhooks:{' '}
+                  {!h ? (
+                    'not registered yet'
+                  ) : h.failed.length ? (
+                    <span style={{ color: 'var(--amber-ink)' }}>{h.failed.join(' · ')}</span>
+                  ) : (
+                    `connected${data.register ? ` (${timeAgo(data.register.at)})` : ''}`
+                  )}
+                </div>
+              </div>
+            </div>
+          )
+        })}
+      </div>
+      {error ? (
+        <div className="mt-2 text-[12px]" style={{ color: 'var(--red-ink)' }}>
+          {error}
+        </div>
+      ) : null}
+    </div>
   )
 }
 

@@ -8,6 +8,7 @@ import {
   positiveMessage,
   verifyWebhookToken,
 } from '@/lib/alerts/positive'
+import { summarizeForSlack } from '@/lib/alerts/ai-summary'
 import { postToSlack, slackConfigured } from '@/lib/alerts/slack'
 import { claim, release } from '@/lib/alerts/store'
 
@@ -55,7 +56,9 @@ export async function POST(req: NextRequest, { params }: { params: { provider: s
   if (!fresh) return NextResponse.json({ ok: true, ignored: 'already announced' })
 
   try {
-    await postToSlack(positiveMessage(event, client.name, `${req.nextUrl.origin}/#/${encodeURIComponent(client.id)}/overview`))
+    // Optional AI triage line; at most a few seconds, skipped on any failure.
+    const ai = await summarizeForSlack(event)
+    await postToSlack(positiveMessage(event, client.name, `${req.nextUrl.origin}/#/${encodeURIComponent(client.id)}/overview`, ai))
   } catch (err) {
     await release(key).catch(() => {})
     console.error('Slack positive alert failed:', err instanceof Error ? err.message : err)

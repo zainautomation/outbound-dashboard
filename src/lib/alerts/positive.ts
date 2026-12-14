@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'crypto'
 import { htmlToText, stripQuoted } from '../text'
 import { context, esc, section, type SlackMessage } from './slack'
+import type { AlertSummary } from './ai-summary'
 
 /*
  * Real-time positive-reply alerts. Each platform calls
@@ -191,7 +192,24 @@ export function linkedinSlug(url: string | undefined): string | undefined {
 
 /* ── Slack message ───────────────────────────────────────────────────────── */
 
-export function positiveMessage(ev: PositiveEvent, clientName: string, dashboardUrl: string): SlackMessage {
+const INTENT_LABEL: Record<AlertSummary['intent'], string> = {
+  book_meeting: 'Wants a meeting',
+  interested: 'Interested',
+  question: 'Has a question',
+  referral: 'Referral',
+  not_now: 'Not now',
+  not_interested: 'Not interested',
+  other: 'Other',
+}
+
+const URGENCY_ICON: Record<AlertSummary['urgency'], string> = { high: ':red_circle:', medium: ':large_orange_circle:', low: ':white_circle:' }
+
+export function positiveMessage(
+  ev: PositiveEvent,
+  clientName: string,
+  dashboardUrl: string,
+  ai?: AlertSummary | null,
+): SlackMessage {
   const who = [esc(ev.lead), ev.title && esc(ev.title), ev.company && esc(ev.company)].filter(Boolean).join(' · ')
   const quote = ev.reply
     ? ev.reply
@@ -206,6 +224,15 @@ export function positiveMessage(ev: PositiveEvent, clientName: string, dashboard
     blocks: [
       section(`:tada: *Positive reply · ${esc(clientName)}*\n*${who}*${ev.email ? `\n${esc(ev.email)}` : ''}`),
       ...(quote ? [section(quote)] : []),
+      ...(ai
+        ? [
+            section(
+              `:robot_face: *AI triage* ${URGENCY_ICON[ai.urgency]} ${INTENT_LABEL[ai.intent]} · ${ai.urgency} urgency\n${esc(ai.summary)}${
+                ai.nextStep ? `\n*Next step:* ${esc(ai.nextStep)}` : ''
+              }`,
+            ),
+          ]
+        : []),
       context(
         [
           `${ev.channel === 'linkedin' ? 'LinkedIn' : 'Email'} · ${esc(ev.label)}`,
@@ -215,6 +242,22 @@ export function positiveMessage(ev: PositiveEvent, clientName: string, dashboard
           .filter(Boolean)
           .join('  ·  '),
       ),
+    ],
+  }
+}
+
+/** A client's platform refuses calls because its paid plan lapsed. */
+export const PLAN_LAPSED = /\b402\b|payment required|active paid plan|subscription (?:has )?(?:expired|ended|inactive|cancel)|plan (?:has )?expired/i
+
+export function planLapsedMessage(clientName: string, source: string, error: string, dashboardUrl: string): SlackMessage {
+  const what = source === 'linkedin' ? 'LinkedIn (HeyReach)' : 'email platform'
+  return {
+    text: `${clientName}: ${what} plan is not active, so positive replies cannot be read`,
+    blocks: [
+      section(
+        `:warning: *${esc(clientName)} · ${what} plan is not active*\nThe platform refuses every request (${esc(error.slice(0, 200))}).\nNo positive replies, stats or webhooks work for this client until the plan is renewed.`,
+      ),
+      context(`Reported once a day by the positive-reply safety net  ·  <${dashboardUrl}|Open in Control Panel>`),
     ],
   }
 }

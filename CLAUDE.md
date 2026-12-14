@@ -131,6 +131,19 @@ Adding a platform: write an adapter returning `ProviderData`, register it in
   first run per workspace only records existing replies (no flood); replies
   older than 7 days are recorded, never posted. `APP_URL` overrides the origin
   used for webhook URLs and Slack links. `postToSlack()` retries 429/5xx.
+  The sync reads every workspace in parallel with a 60s per-call MCP timeout
+  (`withMcpTimeout()` in `mcp.ts`; pages keep 20s) because Instantly can take
+  ~35s per call.
+- **Plan lapsed**: when a platform refuses calls for billing reasons (402 /
+  "active paid plan", `PLAN_LAPSED` in `positive.ts`) the sync posts a Slack
+  warning, at most once per client and source per day (`warn:plan:*` keys).
+- **AI triage in alerts**: if an AI provider is configured, each positive-reply
+  alert gets a summary / intent / urgency / next step (`ai-summary.ts`, 7s
+  budget, skipped on any failure). `AI_SLACK_SUMMARY=0` turns it off.
+- **Alert health** (`GET /api/alerts/health`, admin): config checks, the last
+  safety-net run and the last webhook registration per client, stored in Redis
+  by `health.ts`; shown under the admin "Slack alerts" panel with a
+  **Check now** button (POST `/api/alerts/positive-sync`).
 
 ### Auth Model
 
