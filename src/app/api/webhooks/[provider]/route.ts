@@ -1,7 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getClients } from '@/lib/clients'
-import { firstDelivery, isWebhookProvider, parsePositive, positiveMessage, verifyWebhookToken } from '@/lib/alerts/positive'
+import {
+  ANNOUNCED_TTL_SECONDS,
+  announcedKey,
+  isWebhookProvider,
+  parsePositive,
+  positiveMessage,
+  verifyWebhookToken,
+} from '@/lib/alerts/positive'
 import { postToSlack, slackConfigured } from '@/lib/alerts/slack'
+import { claim, release } from '@/lib/alerts/store'
 
 export const dynamic = 'force-dynamic'
 
@@ -9,6 +17,8 @@ export const dynamic = 'force-dynamic'
  * POST: a platform reports a positive reply. Verified by the per-client token
  * in the URL, then posted to Slack. Always answers 200 for a verified call so
  * the platform does not keep retrying events we chose to ignore.
+ * Each lead is announced once (see announcedKey): later status changes for
+ * the same lead, platform retries and the safety-net sync are all skipped.
  */
 export async function POST(req: NextRequest, { params }: { params: { provider: string } }) {
   const provider = params.provider
@@ -29,12 +39,25 @@ export async function POST(req: NextRequest, { params }: { params: { provider: s
 
   const event = parsePositive(provider, body as Record<string, unknown>)
   if (!event) return NextResponse.json({ ok: true, ignored: 'not a positive reply' })
-  if (!firstDelivery(event.key)) return NextResponse.json({ ok: true, ignored: 'duplicate' })
-  if (!slackConfigured()) return NextResponse.json({ ok: true, ignored: 'slack not configured' })
+  if (!slackConfigured()) {
+    console.error('Positive reply received but SLACK_WEBHOOK_URL is not set')
+    return NextResponse.json({ ok: true, ignored: 'slack not configured' })
+  }
+  const key = announcedKey(client.id, event)
+  let fresh: boolean
+  try {
+    fresh = await claim(key, ANNOUNCED_TTL_SECONDS)
+  } catch (err) {
+    // Store unreachable: better a rare duplicate than a lost positive reply.
+    console.error('Alert store failed, posting anyway:', err instanceof Error ? err.message : err)
+    fresh = true
+  }
+  if (!fresh) return NextResponse.json({ ok: true, ignored: 'already announced' })
 
   try {
     await postToSlack(positiveMessage(event, client.name, `${req.nextUrl.origin}/#/${encodeURIComponent(client.id)}/overview`))
   } catch (err) {
+    await release(key).catch(() => {})
     console.error('Slack positive alert failed:', err instanceof Error ? err.message : err)
     // 500 lets the platform retry later.
     return NextResponse.json({ error: 'Slack delivery failed' }, { status: 500 })

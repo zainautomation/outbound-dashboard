@@ -11,7 +11,14 @@ import { webhookUrl, type WebhookProvider } from './positive'
 
 const WEBHOOK_NAME = 'Zutomate positive'
 
-const INSTANTLY_EVENTS = ['lead_interested', 'lead_meeting_booked', 'custom_label_any_positive']
+// Every status the dashboard counts as positive (see INSTANTLY_POSITIVE in providers/replies.ts).
+const INSTANTLY_EVENTS = [
+  'lead_interested',
+  'lead_meeting_booked',
+  'lead_meeting_completed',
+  'lead_closed',
+  'custom_label_any_positive',
+]
 
 export interface RegisterResult {
   client: string
@@ -37,6 +44,17 @@ function items(res: unknown): Record<string, unknown>[] {
 }
 
 const str = (v: unknown) => (typeof v === 'string' ? v : '')
+
+/** Category ids a Smartlead webhook listens to, whether listed as ids or as { id } objects. */
+function webhookCategoryIds(webhook: Record<string, unknown>): Set<number> {
+  const raw = webhook.category_ids ?? webhook.categories ?? webhook.lead_category_ids
+  const list = Array.isArray(raw) ? raw : []
+  return new Set(
+    list
+      .map(c => (c && typeof c === 'object' ? Number((c as Record<string, unknown>).id) : Number(c)))
+      .filter(Number.isFinite),
+  )
+}
 
 async function registerInstantly(client: Client, origin: string): Promise<RegisterResult> {
   const result: RegisterResult = { client: client.name, platform: 'Instantly', created: [], existing: [] }
@@ -70,18 +88,28 @@ async function registerSmartlead(client: Client, origin: string): Promise<Regist
     const call = async (tool: string, args: Record<string, unknown> = {}) =>
       parseToolJson<unknown>(await session.call(tool, { ...args, smartlead_user_api_key: apiKey }), tool)
 
-    // Smartlead masks webhook URLs in listings, so match on our name.
-    const existing = items(await call('list_webhooks', { limit: 100, offset: 0 }))
-    if (existing.some(w => str(w.name) === WEBHOOK_NAME)) {
-      result.existing.push('LEAD_CATEGORY_UPDATED')
-      return result
-    }
     const categories = items(await call('get_lead_categories'))
     const positive = categories
       .filter(c => str(c.sentiment_type).toLowerCase() === 'positive')
       .map(c => Number(c.id))
       .filter(Number.isFinite)
     if (positive.length === 0) throw new Error('No positive lead categories found')
+
+    // Smartlead masks webhook URLs in listings, so match on our name.
+    const existing = items(await call('list_webhooks', { limit: 100, offset: 0 })).find(w => str(w.name) === WEBHOOK_NAME)
+    if (existing) {
+      // The webhook only fires for the categories it was created with: a positive
+      // category added since then would never alert, so bring the list up to date.
+      const current = webhookCategoryIds(existing)
+      const missing = positive.filter(id => !current.has(id))
+      const webhookId = existing.id ?? existing.webhook_id
+      if (missing.length && webhookId !== undefined) {
+        await call('update_webhook', { webhook_id: Number(webhookId), category_ids: positive })
+        result.created.push(`categories +${missing.length}`)
+      }
+      result.existing.push('LEAD_CATEGORY_UPDATED')
+      return result
+    }
     await call('create_webhook', {
       name: WEBHOOK_NAME,
       webhook_url: webhookUrl(origin, 'smartlead', client.id),

@@ -97,7 +97,22 @@ Adding a platform: write an adapter returning `ProviderData`, register it in
   provider:client under `ALERTS_WEBHOOK_SECRET`. Registered by the admin
   "Connect positive-reply alerts" button (`/api/alerts/setup`), which must run
   from the live site (platforms can't reach localhost) and is idempotent by
-  webhook name.
+  webhook name. Instantly subscribes to every status the dashboard counts as
+  positive (interested, meeting booked/completed, closed, custom positive);
+  Smartlead's webhook category list is re-synced to the current positive
+  categories on every registration (`update_webhook`).
+- **One message per lead**: `announcedKey()` (client + channel + lead email, or
+  name for LinkedIn) is claimed in `src/lib/alerts/store.ts` before posting and
+  released if Slack fails, so the platform retry can post it. The store is
+  Upstash Redis over REST (`KV_REST_API_URL` / `KV_REST_API_TOKEN`) and falls
+  back to process memory without it.
+- **Safety net** (`/api/alerts/positive-sync`, cron 12:30 UTC, same auth as the
+  daily summary): reads each workspace's positive threads and posts any lead not
+  yet announced; also re-registers every client's webhooks (new clients, new
+  Smartlead categories). **Requires Redis** — it refuses to run without it. The
+  first run per workspace only records existing replies (no flood); replies
+  older than 7 days are recorded, never posted. `APP_URL` overrides the origin
+  used for webhook URLs and Slack links. `postToSlack()` retries 429/5xx.
 
 ### Auth Model
 
