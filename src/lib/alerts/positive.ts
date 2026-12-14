@@ -40,27 +40,34 @@ export function webhookUrl(origin: string, provider: WebhookProvider, clientId: 
 
 type Json = Record<string, unknown>
 
-/** First non-empty string found under any of `keys`, searching nested objects breadth-first. */
+/**
+ * First non-empty string found under `keys`, searching nested objects
+ * breadth-first. Within a level, earlier keys win: `lead_email` must beat
+ * `to_email`, which on a reply is our own mailbox.
+ */
 function pick(payload: unknown, keys: string[], maxDepth = 4): string | undefined {
-  const wanted = new Set(keys.map(k => k.toLowerCase()))
+  const wanted = keys.map(k => k.toLowerCase())
   let level: unknown[] = [payload]
   for (let depth = 0; depth <= maxDepth && level.length; depth++) {
     const next: unknown[] = []
+    const found = new Map<string, string>()
     for (const node of level) {
       if (!node || typeof node !== 'object') continue
       for (const [k, v] of Object.entries(node as Json)) {
-        if (wanted.has(k.toLowerCase()) && (typeof v === 'string' || typeof v === 'number') && String(v).trim()) return String(v).trim()
+        const key = k.toLowerCase()
+        if (wanted.includes(key) && !found.has(key) && (typeof v === 'string' || typeof v === 'number') && String(v).trim()) {
+          found.set(key, String(v).trim())
+        }
         if (v && typeof v === 'object') next.push(v)
       }
     }
+    for (const key of wanted) if (found.has(key)) return found.get(key)
     level = next
   }
   return undefined
 }
 
 export interface PositiveEvent {
-  /** Stable key for de-duplicating platform retries. */
-  key: string
   lead: string
   email?: string
   company?: string
@@ -97,7 +104,6 @@ export function parsePositive(provider: WebhookProvider, body: Json): PositiveEv
     if (!label) return null
     const raw = pick(body, ['reply_text', 'reply_html', 'reply_text_snippet', 'body'])
     return {
-      key: `instantly:${type}:${email ?? lead}:${campaign ?? ''}`,
       lead,
       email,
       company,
@@ -119,7 +125,6 @@ export function parsePositive(provider: WebhookProvider, body: Json): PositiveEv
       'Positive'
     const raw = pick(body, ['email_body', 'reply_message', 'reply', 'message'])
     return {
-      key: `smartlead:${email ?? lead}:${label}:${campaign ?? ''}`,
       lead,
       email,
       company,
@@ -136,7 +141,6 @@ export function parsePositive(provider: WebhookProvider, body: Json): PositiveEv
   const lastReply = [...messages].reverse().find(m => m.is_reply === true || m.isReply === true)
   const reply = (lastReply && pick(lastReply, ['message', 'body', 'text'])) ?? pick(body, ['message', 'last_message', 'body'])
   return {
-    key: `heyreach:${pick(body, ['profile_url', 'profileUrl', 'linkedin_id']) ?? lead}:interested`,
     lead,
     email,
     company,
@@ -150,16 +154,21 @@ export function parsePositive(provider: WebhookProvider, body: Json): PositiveEv
 
 /* ── De-duplication ──────────────────────────────────────────────────────── */
 
-const recent = new Map<string, number>()
-const DEDUPE_MS = 15 * 60_000
+/** How long a lead stays "already announced": one Slack message per lead per client. */
+export const ANNOUNCED_TTL_SECONDS = 180 * 24 * 60 * 60
 
-/** True the first time a key is seen within the window (platforms retry deliveries). */
-export function firstDelivery(key: string): boolean {
-  const now = Date.now()
-  for (const [k, at] of recent) if (now - at > DEDUPE_MS) recent.delete(k)
-  if (recent.has(key)) return false
-  recent.set(key, now)
-  return true
+/**
+ * The store key for one lead. Shared by the webhook route and the safety-net
+ * sync, so whichever sees the lead first posts it and the other skips it.
+ * Email leads are keyed by address; LinkedIn leads by name, the one field
+ * both HeyReach's webhook and its conversation list carry.
+ */
+export function announcedKey(clientId: string, ev: Pick<PositiveEvent, 'channel' | 'email' | 'lead'>): string {
+  const id =
+    ev.channel === 'email' && ev.email
+      ? ev.email.trim().toLowerCase()
+      : ev.lead.trim().toLowerCase().replace(/\s+/g, ' ')
+  return `pos:${clientId}:${ev.channel}:${id}`
 }
 
 /* ── Slack message ───────────────────────────────────────────────────────── */
