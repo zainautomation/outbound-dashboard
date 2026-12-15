@@ -194,6 +194,56 @@ function warningText(w: Warning): string {
   return lines.join('\n')
 }
 
+/*
+ * The per-client table is a monospace code block, so the columns line up in
+ * Slack on desktop and mobile. Names are cut to fit; backticks are removed
+ * so a name cannot close the code block.
+ */
+const NAME_WIDTH = 18
+const TABLE_ROWS_PER_BLOCK = 30
+
+function cell(text: string, width: number, right = true): string {
+  const t = text.length > width ? `${text.slice(0, width - 1)}…` : text
+  return right ? t.padStart(width) : t.padEnd(width)
+}
+
+const plainName = (name: string) => name.replace(/`/g, "'").replace(/\s+/g, ' ').trim()
+
+function tableBlocks(title: string, head: string, rows: string[], legend: string): unknown[] {
+  const out: unknown[] = []
+  for (let i = 0; i < rows.length; i += TABLE_ROWS_PER_BLOCK) {
+    const chunk = rows.slice(i, i + TABLE_ROWS_PER_BLOCK)
+    out.push(section(`${i === 0 ? `${title}\n` : ''}\`\`\`${esc([head, ...chunk].join('\n'), 2800)}\`\`\``))
+  }
+  out.push(context(legend))
+  return out
+}
+
+function clientTable(reports: ClientReport[]): unknown[] {
+  const head = [cell('Client', NAME_WIDTH, false), cell('Sent', 7), cell('Pos', 5), cell('OOO', 5), cell('Bnc', 5), cell('Left', 8), '  Status'].join('')
+  const rows = reports.map(r => {
+    const status = r.error ? 'NOT LOADED' : r.warnings.length ? `${r.warnings.length} warning${r.warnings.length === 1 ? '' : 's'}` : 'OK'
+    const nums = r.error
+      ? [cell('–', 7), cell('–', 5), cell('–', 5), cell('–', 5), cell('–', 8)]
+      : [cell(fmt(r.day?.sent), 7), cell(fmt(r.day?.positive), 5), cell(fmt(r.day?.outOfOffice), 5), cell(fmt(r.day?.bounces), 5), cell(fmt(r.untouched), 8)]
+    return [cell(plainName(r.name), NAME_WIDTH, false), ...nums, `  ${status}`].join('')
+  })
+  return tableBlocks(
+    '*By client*',
+    head,
+    rows,
+    'Sent = emails sent · Pos = positive replies · OOO = out of office · Bnc = bounces · Left = untouched leads in active campaigns',
+  )
+}
+
+function linkedinTable(reports: ClientReport[]): unknown[] {
+  const head = [cell('Client', NAME_WIDTH, false), cell('Invites', 9), cell('Accepted', 10), cell('Replies', 9)].join('')
+  const rows = reports.map(r =>
+    [cell(plainName(r.name), NAME_WIDTH, false), cell(fmt(r.linkedin?.connections), 9), cell(fmt(r.linkedin?.accepted), 10), cell(fmt(r.linkedin?.replies), 9)].join(''),
+  )
+  return tableBlocks('*LinkedIn*', head, rows, 'Connection invites sent, invites accepted and replies yesterday (HeyReach).')
+}
+
 const CLIENT_DEADLINE_MS = 240_000
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -233,52 +283,40 @@ export async function buildDailySummary(now = new Date()): Promise<{ message: Sl
   const untouched = reports.reduce((s, r) => s + (r.untouched ?? 0), 0)
   const warningCount = reports.reduce((s, r) => s + r.warnings.length + (r.error ? 1 : 0), 0)
 
-  const attention = reports.filter(r => r.error || r.warnings.length).length
+  const needsAttention = reports.filter(r => r.error || r.warnings.length)
 
   const blocks: unknown[] = [
     header(`:bar_chart: Daily outbound summary · ${label}`),
-    fieldsSection(
-      `*All clients* · ${count(reports.length, 'client')}`,
-      [
-        ...metricFields({ sent: total('sent'), replies: total('replies'), positive: total('positive'), outOfOffice: total('outOfOffice'), bounces: total('bounces') }, untouched),
-        field('Needs attention', attention ? `:warning: ${attention} of ${reports.length} clients` : ':white_check_mark: None'),
-      ],
-    ),
+    fieldsSection(`*All clients* · ${count(reports.length, 'client')}`, [
+      ...metricFields({ sent: total('sent'), replies: total('replies'), positive: total('positive'), outOfOffice: total('outOfOffice'), bounces: total('bounces') }, untouched),
+      field(
+        'Needs attention',
+        needsAttention.length ? `:warning: ${needsAttention.length} of ${reports.length} clients` : ':white_check_mark: None',
+      ),
+    ]),
     divider,
+    ...clientTable(reports),
   ]
 
-  /** Each client's first block, to count how many fit when the message is cut short. */
-  const clientBlocks: unknown[] = []
-  for (const r of reports) {
-    const status = r.error
-      ? ':x: Could not load'
-      : r.warnings.length
-        ? `:warning: ${count(r.warnings.length, 'warning')}`
-        : ':white_check_mark: All good'
-    const title = `*${esc(r.name, 150)}*  ·  _${r.platform}_  ·  ${status}`
-    if (r.error) {
-      blocks.push(section(`${title}\n${esc(r.error, 200)}`))
-      clientBlocks.push(blocks[blocks.length - 1])
-    } else {
-      const fields = metricFields(r.day, r.untouched)
-      if (r.linkedin) {
-        fields.push(
-          field('LinkedIn', `${fmt(r.linkedin.connections)} invites · ${fmt(r.linkedin.accepted)} accepted · ${fmt(r.linkedin.replies)} replies`),
-        )
-      }
-      blocks.push(fieldsSection(title, fields))
-      clientBlocks.push(blocks[blocks.length - 1])
-      if (r.warnings.length) blocks.push(section(r.warnings.map(warningText).join('\n\n').slice(0, 2900)))
+  const withLinkedIn = reports.filter(r => r.linkedin && !r.error)
+  if (withLinkedIn.length) blocks.push(...linkedinTable(withLinkedIn))
+
+  blocks.push(divider)
+  if (needsAttention.length) {
+    blocks.push(section(':rotating_light: *Needs attention*'))
+    for (const r of needsAttention) {
+      const body = r.error
+        ? `*${esc(r.name, 150)}*  ·  _${r.platform}_\n:x: Could not load data: ${esc(r.error, 200)}`
+        : `*${esc(r.name, 150)}*  ·  _${r.platform}_\n${r.warnings.map(warningText).join('\n\n')}`
+      blocks.push(section(body.slice(0, 2900)))
     }
-    blocks.push(divider)
+  } else {
+    blocks.push(section(':white_check_mark: *No warning signs today.* Every client looks healthy.'))
   }
-  if (blocks[blocks.length - 1] === divider) blocks.pop()
 
   // Slack allows 50 blocks per message: keep the closing note and fold the overflow.
   if (blocks.length > 48) {
-    const shown = new Set(blocks.slice(0, 47))
-    const hidden = reports.length - reports.filter((_, i) => shown.has(clientBlocks[i])).length
-    blocks.splice(47, blocks.length - 47, context(`…and ${count(hidden, 'more client')}; see the Control Panel.`))
+    blocks.splice(47, blocks.length - 47, context('…more clients need attention; see the Control Panel.'))
   }
 
   blocks.push(
