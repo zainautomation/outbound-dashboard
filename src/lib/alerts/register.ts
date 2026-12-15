@@ -63,11 +63,20 @@ async function registerInstantly(client: Client, origin: string): Promise<Regist
   try {
     const existing = items(parseToolJson(await session.call('webhooks_list', { limit: 100 }), 'webhooks_list'))
     for (const event of INSTANTLY_EVENTS) {
-      const found = existing.some(
+      const found = existing.find(
         w => str(w.event_type) === event && (str(w.target_hook_url) === url || str(w.name) === `${WEBHOOK_NAME} ${event}`),
       )
       if (found) {
-        result.existing.push(event)
+        // Created from an older origin or before ALERTS_WEBHOOK_SECRET was rotated:
+        // every delivery would be refused (401), so point it at the current URL.
+        const target = str(found.target_hook_url)
+        const id = str(found.id)
+        if (target && target !== url && id) {
+          await session.call('webhooks_update', { id, target_hook_url: url })
+          result.created.push(`${event} (url updated)`)
+        } else {
+          result.existing.push(event)
+        }
         continue
       }
       await session.call('webhooks_create', { target_hook_url: url, event_type: event, name: `${WEBHOOK_NAME} ${event}` })

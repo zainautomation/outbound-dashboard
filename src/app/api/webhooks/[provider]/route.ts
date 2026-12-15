@@ -10,9 +10,11 @@ import {
 } from '@/lib/alerts/positive'
 import { summarizeForSlack } from '@/lib/alerts/ai-summary'
 import { postToSlack, slackConfigured } from '@/lib/alerts/slack'
-import { claim, release } from '@/lib/alerts/store'
+import { PENDING_CLAIM_SECONDS, claim, confirm, release } from '@/lib/alerts/store'
 
 export const dynamic = 'force-dynamic'
+/** AI summary (≤4s) + Slack retries (≤ ~50s) must finish before the function is killed. */
+export const maxDuration = 60
 
 /**
  * POST: a platform reports a positive reply. Verified by the per-client token
@@ -46,24 +48,38 @@ export async function POST(req: NextRequest, { params }: { params: { provider: s
   }
   const key = announcedKey(client.id, event)
   let fresh: boolean
+  let stored = true
   try {
-    fresh = await claim(key, ANNOUNCED_TTL_SECONDS)
+    // A short hold while posting: if this function dies mid-post, the hold
+    // lapses and the platform retry (or the safety net) posts the lead.
+    fresh = await claim(key, PENDING_CLAIM_SECONDS)
   } catch (err) {
     // Store unreachable: better a rare duplicate than a lost positive reply.
     console.error('Alert store failed, posting anyway:', err instanceof Error ? err.message : err)
     fresh = true
+    stored = false
   }
   if (!fresh) return NextResponse.json({ ok: true, ignored: 'already announced' })
 
   try {
     // Optional AI triage line; at most a few seconds, skipped on any failure.
-    const ai = await summarizeForSlack(event)
-    await postToSlack(positiveMessage(event, client.name, `${req.nextUrl.origin}/#/${encodeURIComponent(client.id)}/overview`, ai))
+    const ai = await summarizeForSlack(event, 4_000)
+    await postToSlack(positiveMessage(event, client.name, `${appOrigin(req)}/#/${encodeURIComponent(client.id)}/overview`, ai))
   } catch (err) {
-    await release(key).catch(() => {})
+    if (stored) await release(key).catch(() => {})
     console.error('Slack positive alert failed:', err instanceof Error ? err.message : err)
     // 500 lets the platform retry later.
     return NextResponse.json({ error: 'Slack delivery failed' }, { status: 500 })
   }
+  if (stored) {
+    await confirm(key, ANNOUNCED_TTL_SECONDS).catch(err =>
+      console.error('Alert store confirm failed:', err instanceof Error ? err.message : err),
+    )
+  }
   return NextResponse.json({ ok: true })
+}
+
+/** APP_URL pins the public origin (same as the safety net), so links match. */
+function appOrigin(req: NextRequest): string {
+  return process.env.APP_URL?.trim().replace(/\/$/, '') || req.nextUrl.origin
 }

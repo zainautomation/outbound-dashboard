@@ -1,4 +1,4 @@
-import { createHash, createHmac, timingSafeEqual } from 'crypto'
+import { createHmac, scryptSync, timingSafeEqual } from 'crypto'
 import type { NextRequest, NextResponse } from 'next/server'
 import { getAdminCredentials, getClients } from './clients'
 
@@ -8,8 +8,12 @@ import { getAdminCredentials, getClients } from './clients'
  * resolves the caller from this cookie instead.
  *
  * The cookie is `base64url(payload).base64url(hmac)`. The signing secret is
- * SESSION_SECRET when set; otherwise it is derived from every configured
- * credential, so changing any password signs everyone out.
+ * SESSION_SECRET when set (set it in production); otherwise it is derived
+ * from every configured credential with scrypt, so a cookie cannot be used as
+ * a fast offline oracle for guessing passwords.
+ *
+ * Each cookie carries a fingerprint of the password it was issued for
+ * (`pv`), so changing a password signs that user out everywhere.
  */
 
 export const SESSION_COOKIE = 'zt_session'
@@ -17,7 +21,9 @@ const MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 
 type Identity = { role: 'admin'; username: string } | { role: 'user'; username: string; clientId: string }
 
-export type SessionClaims = Identity & { exp: number }
+export type SessionClaims = Identity & { exp: number; pv?: string }
+
+let derived: { material: string; key: string } | undefined
 
 function secret(): string {
   const configured = process.env.SESSION_SECRET?.trim()
@@ -27,7 +33,20 @@ function secret(): string {
     admin ? `${admin.username}:${admin.password}` : '',
     ...getClients().map(c => `${c.id}:${c.username}:${c.password}`),
   ].join('|')
-  return createHash('sha256').update(`zutomate-session|${material}`).digest('hex')
+  if (derived?.material !== material) {
+    derived = { material, key: scryptSync(material, 'zutomate-session', 32, { N: 1 << 15, r: 8, p: 1, maxmem: 64 << 20 }).toString('hex') }
+  }
+  return derived.key
+}
+
+/** Short HMAC of the current password: a password change invalidates old cookies. */
+function passwordVersion(identity: Identity): string | null {
+  const password =
+    identity.role === 'admin'
+      ? getAdminCredentials()?.password
+      : getClients().find(c => c.id === identity.clientId)?.password
+  if (!password) return null
+  return createHmac('sha256', secret()).update(`pv|${identity.username}|${password}`).digest('base64url').slice(0, 16)
 }
 
 function sign(data: string): string {
@@ -35,7 +54,7 @@ function sign(data: string): string {
 }
 
 export function createSessionToken(claims: Identity): string {
-  const payload = { ...claims, exp: Math.floor(Date.now() / 1000) + MAX_AGE_SECONDS }
+  const payload = { ...claims, exp: Math.floor(Date.now() / 1000) + MAX_AGE_SECONDS, pv: passwordVersion(claims) ?? undefined }
   const data = Buffer.from(JSON.stringify(payload)).toString('base64url')
   return `${data}.${sign(data)}`
 }
@@ -58,13 +77,19 @@ export function verifySessionToken(token: string | undefined): SessionClaims | n
   }
   if (typeof claims.exp !== 'number' || claims.exp < Date.now() / 1000) return null
 
-  // A removed client or renamed admin loses access even with a valid signature.
+  // A removed client, renamed admin or changed password loses access even with a valid signature.
+  let identityOk: boolean
   if (claims.role === 'admin') {
     const admin = getAdminCredentials()
-    return admin && admin.username === claims.username ? claims : null
+    identityOk = Boolean(admin && admin.username === claims.username)
+  } else {
+    const client = getClients().find(c => c.id === claims.clientId)
+    identityOk = Boolean(client && client.username === claims.username)
   }
-  const client = getClients().find(c => c.id === claims.clientId)
-  return client && client.username === claims.username ? claims : null
+  if (!identityOk) return null
+  const pv = passwordVersion(claims)
+  if (!pv || typeof claims.pv !== 'string' || claims.pv.length !== pv.length) return null
+  return timingSafeEqual(Buffer.from(claims.pv), Buffer.from(pv)) ? claims : null
 }
 
 export function readSession(req: NextRequest): SessionClaims | null {

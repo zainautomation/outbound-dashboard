@@ -15,18 +15,28 @@ export function slackConfigured(): boolean {
 
 const SLACK_ATTEMPTS = 3
 
-/**
- * Posts one message. Slack rate-limits incoming webhooks to about one message
- * per second, so a burst of positive replies gets 429s: those (and 5xx /
- * network errors) are retried, honouring Retry-After.
- */
-export async function postToSlack(message: SlackMessage): Promise<void> {
-  const url = process.env.SLACK_WEBHOOK_URL?.trim()
-  if (!url) throw new Error('SLACK_WEBHOOK_URL is not set')
+/** `retryable` is false when Slack rejected the payload itself (a retry would fail the same way). */
+export class SlackError extends Error {
+  constructor(
+    message: string,
+    readonly retryable: boolean,
+  ) {
+    super(message)
+  }
+}
+
+/** Slack allows about one message per second per webhook. */
+const MIN_GAP_MS = 1100
+let lastPostAt = 0
+
+async function send(url: string, message: SlackMessage): Promise<void> {
   const body = JSON.stringify(message)
   let lastError = 'Slack delivery failed'
   for (let attempt = 1; attempt <= SLACK_ATTEMPTS; attempt++) {
     let wait = 1000 * attempt
+    const gap = lastPostAt + MIN_GAP_MS - Date.now()
+    if (gap > 0) await new Promise(r => setTimeout(r, gap))
+    lastPostAt = Date.now()
     try {
       const res = await fetch(url, {
         method: 'POST',
@@ -36,20 +46,43 @@ export async function postToSlack(message: SlackMessage): Promise<void> {
       })
       if (res.ok) return
       lastError = `Slack rejected the message (${res.status}: ${(await res.text()).slice(0, 120)})`
-      if (res.status !== 429 && res.status < 500) break // a bad payload won't succeed on retry
+      if (res.status !== 429 && res.status < 500) throw new SlackError(lastError, false) // a bad payload won't succeed on retry
       const retryAfter = Number(res.headers.get('retry-after'))
       if (Number.isFinite(retryAfter) && retryAfter > 0) wait = Math.min(retryAfter, 10) * 1000
     } catch (err) {
+      if (err instanceof SlackError) throw err
       lastError = `Slack unreachable (${err instanceof Error ? err.message : 'network error'})`
     }
     if (attempt < SLACK_ATTEMPTS) await new Promise(r => setTimeout(r, wait))
   }
-  throw new Error(lastError)
+  throw new SlackError(lastError, true)
 }
 
-/** Slack mrkdwn needs &, < and > escaped in user-supplied text. */
-export function esc(text: string | undefined | null): string {
-  return (text ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+/**
+ * Posts one message. 429s, 5xx and network errors are retried, honouring
+ * Retry-After, and posts are spaced about a second apart. If Slack rejects the
+ * blocks themselves (e.g. a field too long), the plain-text fallback is sent
+ * instead, so one odd lead can never block the alerts behind it.
+ */
+export async function postToSlack(message: SlackMessage): Promise<void> {
+  const url = process.env.SLACK_WEBHOOK_URL?.trim()
+  if (!url) throw new SlackError('SLACK_WEBHOOK_URL is not set', false)
+  try {
+    await send(url, message)
+  } catch (err) {
+    if (!(err instanceof SlackError) || err.retryable || !message.blocks) throw err
+    await send(url, { text: message.text.slice(0, 3000) })
+  }
+}
+
+/**
+ * Slack mrkdwn needs &, < and > escaped in user-supplied text. Escaping also
+ * defuses <!channel>, <!here> and <url|label> links typed by a lead. `max`
+ * caps the length so a huge field cannot make Slack reject the message.
+ */
+export function esc(text: string | undefined | null, max = 500): string {
+  const t = (text ?? '').length > max ? `${(text ?? '').slice(0, max)}…` : text ?? ''
+  return t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
 export const section = (text: string) => ({ type: 'section', text: { type: 'mrkdwn', text } })

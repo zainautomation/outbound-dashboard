@@ -1,4 +1,5 @@
 import { redact } from '../authorize'
+import { withFreshData } from '../cache'
 import { getClients, type Client } from '../clients'
 import { fetchProviderData } from '../providers'
 import { withMcpTimeout } from '../providers/mcp'
@@ -8,8 +9,8 @@ import { summarizeForSlack } from './ai-summary'
 import { recordRegister, recordSync } from './health'
 import { ANNOUNCED_TTL_SECONDS, PLAN_LAPSED, announcedKey, planLapsedMessage, positiveMessage, type PositiveEvent } from './positive'
 import { registerClientWebhooks, type RegisterResult } from './register'
-import { postToSlack } from './slack'
-import { claim, exists, markAll, release, storeConfigured } from './store'
+import { SlackError, postToSlack } from './slack'
+import { PENDING_CLAIM_SECONDS, claim, confirm, exists, markAll, release, storeConfigured } from './store'
 
 /*
  * Safety net for real-time positive-reply alerts. Webhooks can be missed: a
@@ -28,7 +29,9 @@ const BASELINE_TTL_SECONDS = 5 * 365 * 24 * 60 * 60
 const MCP_TIMEOUT_MS = 60_000
 /** Reading every workspace, in parallel; leaves room to post and register within 300s. */
 const FETCH_DEADLINE_MS = 150_000
-const REGISTER_DEADLINE_MS = 80_000
+const REGISTER_DEADLINE_MS = 60_000
+/** Stop posting after this much of the run (Vercel kills it at 300s); the rest waits for the next run. */
+const POST_BUDGET_MS = 210_000
 /** A lapsed plan is reported at most once per client and source in this window. */
 const PLAN_WARNING_TTL_SECONDS = 20 * 60 * 60
 
@@ -77,20 +80,26 @@ function sources(client: Client): { name: string; threads: Promise<PositiveThrea
   const email =
     client.provider === 'smartlead'
       ? fetchSmartleadThreads(client.mcpUrl)
-      : fetchProviderData('instantly', client.mcpUrl).then(data =>
-          fetchInstantlyThreads(client.mcpUrl, new Map(data.campaigns.map(c => [c.id, c.name]))),
-        )
+      : fetchProviderData('instantly', client.mcpUrl)
+          // Campaign names are only labels: their failure must not hide the replies.
+          .then(data => new Map(data.campaigns.map(c => [c.id, c.name])))
+          .catch(() => new Map<string, string>())
+          .then(names => fetchInstantlyThreads(client.mcpUrl, names))
   const all = [
     { name: 'email', threads: email },
     ...(client.linkedinMcpUrl ? [{ name: 'linkedin', threads: fetchHeyReachThreads(client.linkedinMcpUrl) }] : []),
   ]
-  for (const s of all) s.threads.catch(() => {}) // awaited later; avoid unhandled rejections meanwhile
-  return all.map(s => ({ ...s, threads: deadline(s.threads, FETCH_DEADLINE_MS, 'reading replies') }))
+  return all.map(s => {
+    const threads = deadline(s.threads, FETCH_DEADLINE_MS, 'reading replies')
+    // Awaited later, one client at a time: mark handled now so an early failure
+    // (e.g. a 402 while another client is still posting) is not an unhandled rejection.
+    threads.catch(() => {})
+    return { ...s, threads }
+  })
 }
 
 async function warnPlanLapsed(client: Client, source: string, error: string, dashboardUrl: string): Promise<void> {
-  const day = new Date().toISOString().slice(0, 10)
-  const key = `warn:plan:${client.id}:${source}:${day}`
+  const key = `warn:plan:${client.id}:${source}`
   if (!(await claim(key, PLAN_WARNING_TTL_SECONDS).catch(() => false))) return
   await postToSlack(planLapsedMessage(client.name, source, error, dashboardUrl)).catch(async () => {
     await release(key).catch(() => {})
@@ -101,6 +110,7 @@ async function syncClient(
   client: Client,
   origin: string,
   fetched: { name: string; threads: Promise<PositiveThread[]> }[],
+  postDeadline: number,
 ): Promise<SyncReport> {
   const report: SyncReport = { client: client.name, posted: 0, baselined: 0, errors: [] }
   const dashboardUrl = `${origin}/#/${encodeURIComponent(client.id)}/overview`
@@ -118,36 +128,62 @@ async function syncClient(
       }
       continue
     }
-    const keyed = threads.map(t => ({ thread: t, event: toEvent(t), key: '' }))
-    for (const k of keyed) k.key = announcedKey(client.id, k.event)
-
-    const baselineKey = `pos:baseline:${client.id}:${source.name}`
-    if (!(await exists(baselineKey))) {
-      await markAll(keyed.map(k => k.key), ANNOUNCED_TTL_SECONDS)
-      await markAll([baselineKey], BASELINE_TTL_SECONDS)
-      report.baselined += keyed.length
-      continue
+    try {
+      await syncSource(client, source.name, threads, dashboardUrl, postDeadline, report)
+    } catch (err) {
+      // A store (Redis) error ends this source only; the next source still runs.
+      report.errors.push(`${source.name}: ${redact(err instanceof Error ? err.message : 'failed')}`)
     }
-
-    const stale = keyed.filter(k => !isRecent(k.thread.lastAt)).map(k => k.key)
-    // Old replies are only recorded; expired keys must not resurface as "new".
-    for (const k of keyed.filter(k => isRecent(k.thread.lastAt))) {
-      if (!(await claim(k.key, ANNOUNCED_TTL_SECONDS))) continue
-      try {
-        const ai = await summarizeForSlack(k.event)
-        await postToSlack(positiveMessage(k.event, client.name, dashboardUrl, ai))
-        report.posted++
-      } catch (err) {
-        await release(k.key).catch(() => {})
-        report.errors.push(`Slack: ${err instanceof Error ? err.message : 'failed'}`)
-        break // Slack is down: the next run retries the rest
-      }
-    }
-    const unseen: string[] = []
-    for (const key of stale) if (!(await exists(key))) unseen.push(key)
-    await markAll(unseen, ANNOUNCED_TTL_SECONDS)
   }
   return report
+}
+
+async function syncSource(
+  client: Client,
+  sourceName: string,
+  threads: PositiveThread[],
+  dashboardUrl: string,
+  postDeadline: number,
+  report: SyncReport,
+): Promise<void> {
+  const keyed = threads.map(t => {
+    const event = toEvent(t)
+    return { thread: t, event, key: announcedKey(client.id, event) }
+  })
+
+  const baselineKey = `pos:baseline:${client.id}:${sourceName}`
+  if (!(await exists(baselineKey))) {
+    await markAll(keyed.map(k => k.key), ANNOUNCED_TTL_SECONDS)
+    await markAll([baselineKey], BASELINE_TTL_SECONDS)
+    report.baselined += keyed.length
+    return
+  }
+
+  for (const k of keyed.filter(k => isRecent(k.thread.lastAt))) {
+    if (Date.now() > postDeadline) {
+      report.errors.push(`${sourceName}: time budget used, remaining leads wait for the next run`)
+      break
+    }
+    if (!(await claim(k.key, PENDING_CLAIM_SECONDS))) continue
+    try {
+      const ai = await summarizeForSlack(k.event)
+      await postToSlack(positiveMessage(k.event, client.name, dashboardUrl, ai))
+    } catch (err) {
+      await release(k.key).catch(() => {})
+      report.errors.push(`Slack: ${err instanceof Error ? err.message : 'failed'}`)
+      // Slack down or rate-limited: stop, the next run retries. A rejected
+      // message (after the plain-text fallback) only skips this lead.
+      if (!(err instanceof SlackError) || err.retryable) break
+      continue
+    }
+    report.posted++
+    await confirm(k.key, ANNOUNCED_TTL_SECONDS)
+  }
+
+  // Old replies are only recorded; expired keys must not resurface as "new".
+  const unseen: string[] = []
+  for (const k of keyed.filter(k => !isRecent(k.thread.lastAt))) if (!(await exists(k.key))) unseen.push(k.key)
+  await markAll(unseen, ANNOUNCED_TTL_SECONDS)
 }
 
 /**
@@ -167,14 +203,15 @@ export async function syncPositiveReplies(origin: string, register = false): Pro
   const canRegister = register && Boolean(process.env.ALERTS_WEBHOOK_SECRET?.trim()) && !/localhost|127\.0\.0\.1/.test(origin)
   const started = Date.now()
 
-  return withMcpTimeout(MCP_TIMEOUT_MS, async () => {
+  return withFreshData(() => withMcpTimeout(MCP_TIMEOUT_MS, async () => {
     const clients = getClients()
+    const postDeadline = started + POST_BUDGET_MS
     const fetched = clients.map(client => sources(client))
 
     const reports: SyncReport[] = []
     for (const [i, client] of clients.entries()) {
       reports.push(
-        await syncClient(client, origin, fetched[i]).catch((err): SyncReport => ({
+        await syncClient(client, origin, fetched[i], postDeadline).catch((err): SyncReport => ({
           client: client.name,
           posted: 0,
           baselined: 0,
@@ -201,5 +238,5 @@ export async function syncPositiveReplies(origin: string, register = false): Pro
 
     await recordSync({ at: new Date().toISOString(), durationMs: Date.now() - started, reports })
     return reports
-  })
+  }))
 }

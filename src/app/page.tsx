@@ -40,8 +40,14 @@ const VIEWS: View[] = ['overview', 'activity', 'email', 'linkedin', 'inboxes']
 /** The current screen lives in the URL hash (#/clientId/view) so a refresh lands on the same page. */
 function readRoute(): { client: string; view: View } {
   const [, client = '', view = 'overview'] = (typeof window === 'undefined' ? '' : window.location.hash).split('/')
+  let decoded = ''
+  try {
+    decoded = decodeURIComponent(client)
+  } catch {
+    // A malformed link (#/%E0%A4%A/…) must not lock anyone out: fall back to home.
+  }
   return {
-    client: client === 'all' ? ALL_CLIENTS : decodeURIComponent(client),
+    client: client === 'all' ? ALL_CLIENTS : decoded,
     view: (VIEWS as string[]).includes(view) ? (view as View) : 'overview',
   }
 }
@@ -51,7 +57,9 @@ function readRoute(): { client: string; view: View } {
  * real numbers at once and refreshes behind the top progress bar instead of
  * waiting on the platforms. Scoped to the signed-in user, cleared on sign-out.
  */
-const SNAP_PREFIX = 'zt:snap:'
+const SNAP_ROOT = 'zt:snap:'
+/** Bump the version when DashboardData / OverviewData change shape: old snapshots are then ignored. */
+const SNAP_PREFIX = `${SNAP_ROOT}v2:`
 const OVERVIEW_KEY = '__overview__'
 
 function saveSnapshot(username: string, key: string, value: unknown) {
@@ -83,7 +91,7 @@ function loadSnapshots(username: string): { overview: OverviewData | null; works
 function clearSnapshots() {
   try {
     Object.keys(localStorage)
-      .filter(k => k.startsWith(SNAP_PREFIX))
+      .filter(k => k.startsWith(SNAP_ROOT))
       .forEach(k => localStorage.removeItem(k))
   } catch {
     // Nothing to clear.
@@ -108,6 +116,12 @@ export default function Home() {
   const [repliesOpen, setRepliesOpen] = useState(false)
   const [repliesClient, setRepliesClient] = useState('')
   const intervalRef = useRef<ReturnType<typeof setInterval>>()
+  /** Bumped on sign-out / expiry: answers to requests from before are dropped (no data written after logout). */
+  const sessionGen = useRef(0)
+  /** The client on screen, so a slow answer for another client can't set this one's error or spinner. */
+  const selectedRef = useRef(ALL_CLIENTS)
+  /** One request per client at a time; a newer answer is never replaced by an older one. */
+  const inflight = useRef(new Set<string>())
 
   const [authUser, setAuthUser] = useState('')
   const [authPass, setAuthPass] = useState('')
@@ -154,7 +168,8 @@ export default function Home() {
         body: JSON.stringify({ username: authUser, password: authPass }),
       })
       if (!res.ok) {
-        setAuthError('Invalid credentials. Please try again.')
+        const j = await res.json().catch(() => ({}))
+        setAuthError(res.status === 429 && j.error ? j.error : 'Invalid credentials. Please try again.')
         return
       }
       setAuthPass('')
@@ -165,6 +180,7 @@ export default function Home() {
   }
 
   function logout() {
+    sessionGen.current++
     clearInterval(intervalRef.current)
     fetch('/api/auth', { method: 'DELETE' }).catch(() => {})
     clearSnapshots()
@@ -184,24 +200,37 @@ export default function Home() {
     setRepliesOpen(false)
   }
 
+  useEffect(() => {
+    selectedRef.current = selectedClient
+  }, [selectedClient])
+
   const sync = useCallback(async (clientId: string, sess: Session) => {
     const wantsOverview = sess.role === 'admin' && clientId === ALL_CLIENTS
-    setSyncing(true)
+    // The 30s poll must not stack requests when a platform is slow.
+    if (inflight.current.has(clientId)) return
+    inflight.current.add(clientId)
+    const gen = sessionGen.current
+    const current = () => gen === sessionGen.current
+    const onScreen = () => current() && selectedRef.current === clientId
+    if (selectedRef.current === clientId) setSyncing(true)
     try {
       const res = await fetch(wantsOverview ? '/api/overview' : '/api/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(wantsOverview ? {} : { clientId }),
       })
+      if (!current()) return // signed out meanwhile: keep nothing
       if (res.status === 401) {
         // Session expired or credentials changed — back to sign-in.
+        sessionGen.current++
         clearSnapshots()
         setSession(null)
         return
       }
       const json = await res.json()
       if (!res.ok) throw new Error(json.error || 'Sync failed')
-      setError('')
+      if (!current()) return
+      if (onScreen()) setError('')
       if (wantsOverview) {
         setOverview(json)
         saveSnapshot(sess.username, OVERVIEW_KEY, json)
@@ -212,13 +241,15 @@ export default function Home() {
           const old = prev[clientId]
           const merged =
             next.linkedinError && old?.linkedin ? { ...next, linkedin: old.linkedin, linkedinError: undefined } : next
-          saveSnapshot(sess.username, clientId, merged)
+          if (current()) saveSnapshot(sess.username, clientId, merged)
           return { ...prev, [clientId]: merged }
         })
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Sync failed')
+      if (onScreen()) setError(e instanceof Error ? e.message : 'Sync failed')
     } finally {
-      setSyncing(false)
+      inflight.current.delete(clientId)
+      // The progress bar follows the client on screen, not a slow request for another one.
+      setSyncing(inflight.current.has(selectedRef.current))
     }
   }, [])
 
@@ -3014,6 +3045,11 @@ function checkAiAvailable(): Promise<boolean> {
     .then(r => (r.ok ? r.json() : { configured: false }))
     .then(j => Boolean(j.configured))
     .catch(() => false)
+    .then(ok => {
+      // Remember only a yes: a 401 or network blip must not hide AI until a full reload.
+      if (!ok) aiAvailable = null
+      return ok
+    })
   return aiAvailable
 }
 

@@ -110,7 +110,7 @@ async function fetchHeyReachLive(mcpUrl: string): Promise<LinkedInData> {
         const res = await call<Paged<T>>(tool, { offset: page * PAGE_SIZE, limit: PAGE_SIZE })
         const items = res.items ?? []
         all.push(...items)
-        if (items.length < PAGE_SIZE || all.length >= num(res.totalCount)) break
+        if (items.length < PAGE_SIZE || (res.totalCount !== undefined && all.length >= num(res.totalCount))) break
       }
       return all
     }

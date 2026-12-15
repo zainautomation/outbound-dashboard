@@ -9,21 +9,33 @@ import type { AuthResponse } from './types'
  */
 export function redact(message: string): string {
   let safe = message
+  const secrets: (string | undefined)[] = []
   for (const { mcpUrl, linkedinMcpUrl } of getClients()) {
-    for (const secret of [mcpUrl, linkedinMcpUrl, ...queryValues(mcpUrl), ...queryValues(linkedinMcpUrl)]) {
-      if (secret) safe = safe.split(secret).join('[redacted]')
-    }
+    secrets.push(mcpUrl, linkedinMcpUrl, ...urlSecrets(mcpUrl), ...urlSecrets(linkedinMcpUrl))
+  }
+  // Other server-only secrets, in case a library ever echoes one.
+  for (const name of ['GROQ_API_KEY', 'OPENROUTER_API_KEY', 'SLACK_WEBHOOK_URL', 'CRON_SECRET', 'ALERTS_WEBHOOK_SECRET', 'SESSION_SECRET', 'KV_REST_API_TOKEN', 'UPSTASH_REDIS_REST_TOKEN']) {
+    secrets.push(process.env[name]?.trim())
+  }
+  // Longest first, so a full URL is replaced before the key inside it.
+  for (const secret of secrets.filter((s): s is string => Boolean(s && s.length >= 12)).sort((a, b) => b.length - a.length)) {
+    safe = safe.split(secret).join('[redacted]')
   }
   return safe
 }
 
-/** A key can also leak on its own (HeyReach's xMcpKey, Smartlead's api key), raw or URL-decoded. */
-function queryValues(url: string | undefined): string[] {
-  const query = url?.split('?')[1]
-  if (!query) return []
-  return query.split('&').flatMap(pair => {
-    const raw = pair.includes('=') ? pair.split('=')[1] : pair
-    if (!raw || raw.length < 12) return []
+/**
+ * A key can also leak on its own: in the query (HeyReach's xMcpKey,
+ * Smartlead's api key) or as a path segment (Instantly's /mcp/KEY), raw or
+ * URL-decoded.
+ */
+function urlSecrets(url: string | undefined): string[] {
+  if (!url) return []
+  const [base, query = ''] = url.split('?')
+  const path = base.replace(/^[a-z]+:\/\/[^/]+/i, '').split('/')
+  const parts = [...path, ...query.split('&').map(pair => (pair.includes('=') ? pair.split(/=(.*)/)[1] : pair))]
+  return parts.flatMap(raw => {
+    if (!raw || raw.length < 16) return []
     try {
       return [raw, decodeURIComponent(raw)]
     } catch {

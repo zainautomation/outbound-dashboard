@@ -116,6 +116,12 @@ Adding a platform: write an adapter returning `ProviderData`, register it in
   positive (interested, meeting booked/completed, closed, custom positive);
   Smartlead's webhook category list is re-synced to the current positive
   categories on every registration (`update_webhook`).
+- **Claims are two-step**: a lead is claimed for 3 min (`PENDING_CLAIM_SECONDS`)
+  while posting and `confirm()`ed for 180 days only after Slack accepts it, so a
+  function killed mid-post never marks a lead as announced. If Slack rejects
+  the blocks, `postToSlack()` sends the plain-text fallback instead; posts are
+  spaced 1.1s apart. Leads with no email, profile or real name are keyed on
+  their content (`anon:` hash), never on a placeholder name.
 - **One message per lead**: `announcedKey()` (client + channel + lead email, or
   the linkedin.com/in/ slug for LinkedIn, name only as a last resort) is claimed in `src/lib/alerts/store.ts` before posting and
   released if Slack fails, so the platform retry can post it. The store is
@@ -131,7 +137,8 @@ Adding a platform: write an adapter returning `ProviderData`, register it in
   first run per workspace only records existing replies (no flood); replies
   older than 7 days are recorded, never posted. `APP_URL` overrides the origin
   used for webhook URLs and Slack links. `postToSlack()` retries 429/5xx.
-  The sync reads every workspace in parallel with a 60s per-call MCP timeout
+  The sync bypasses the provider cache (`withFreshData()` in `cache.ts`), and
+  reads every workspace in parallel with a 60s per-call MCP timeout
   (`withMcpTimeout()` in `mcp.ts`; pages keep 20s) because Instantly can take
   ~35s per call.
 - **Plan lapsed**: when a platform refuses calls for billing reasons (402 /
@@ -155,6 +162,12 @@ Two roles validated against env vars only — no database:
 `getAdminCredentials()` returns `null` when the env vars are unset — there is
 deliberately no default value, so a misconfigured deployment fails closed rather
 than granting admin access. **Do not reintroduce a fallback.**
+
+Sign-in is rate-limited (`src/lib/rate-limit.ts`: 5 failures per IP +
+username, 25 per IP, per 15 min, in Redis) and credentials are compared in
+constant time (`safeEqual`). Set `SESSION_SECRET` in production; without it
+the key is derived from the credentials with scrypt. Each cookie carries a
+password fingerprint (`pv`), so a password change signs that user out.
 
 Sign-in sets a signed, httpOnly `zt_session` cookie (`src/lib/session.ts`, HMAC,
 7 days); the browser never keeps the password, and a refresh restores the

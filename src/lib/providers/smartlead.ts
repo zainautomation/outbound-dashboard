@@ -1,4 +1,4 @@
-import { num, openMcpSession, parseToolJson } from './mcp'
+import { isTransient, num, openMcpSession, parseToolJson } from './mcp'
 import type { Campaign, CampaignAnalytics, CampaignStatus, DailyPoint, EmailAccount, ProviderData } from '../types'
 
 interface SmartleadCampaign {
@@ -134,11 +134,15 @@ async function listAccounts(
   call: <T>(tool: string, args?: Record<string, unknown>) => Promise<T>,
 ): Promise<SmartleadAccount[]> {
   const all: SmartleadAccount[] = []
+  const seen = new Set<string>()
   for (let page = 0; page < 20; page++) {
     const batch = await call<SmartleadAccount[]>('get_email_accounts', { offset: page * ACCOUNT_PAGE, limit: ACCOUNT_PAGE })
     const list = Array.isArray(batch) ? batch : []
-    all.push(...list)
-    if (list.length < ACCOUNT_PAGE) break
+    // If the server ignores `offset`, the same page comes back: stop instead of counting it 20 times.
+    const fresh = list.filter(a => !seen.has(String(a.id)))
+    for (const a of fresh) seen.add(String(a.id))
+    all.push(...fresh)
+    if (list.length < ACCOUNT_PAGE || fresh.length === 0) break
   }
   return all
 }
@@ -187,8 +191,11 @@ export async function fetchSmartlead(mcpUrl: string): Promise<ProviderData> {
             bounces: num(a.bounce_count),
             opportunityValue: num(a.campaign_lead_stats?.revenue),
           }
-        } catch {
-          // One bad campaign should not blank the whole workspace.
+        } catch (err) {
+          // Rate limit / timeout (after retries): fail the whole read, so the
+          // cache serves the last complete numbers instead of silently low totals.
+          if (isTransient(err)) throw err
+          // A campaign the platform refuses outright should not blank the workspace.
           return null
         }
       })

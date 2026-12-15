@@ -109,8 +109,21 @@ async function openHttpSession(url: string): Promise<McpSession> {
       })
 
       const body = await toolRes.text()
+      if (!toolRes.ok) {
+        // Surface the real cause (401, 402 Payment Required, …) instead of "Empty content".
+        const detail = parseFrames(body)[0]?.error?.message ?? body.replace(/\s+/g, ' ').slice(0, 200)
+        throw new Error(`HTTP ${toolRes.status} from tool ${tool}: ${detail}`)
+      }
       // Responses arrive as one SSE frame, or as plain JSON from stateless servers.
-      const [frame] = parseFrames(body).concat(body.trim().startsWith('{') ? [JSON.parse(body)] : [])
+      let plain: any[] = []
+      if (body.trim().startsWith('{')) {
+        try {
+          plain = [JSON.parse(body)]
+        } catch {
+          /* not JSON: fall through to "No data" */
+        }
+      }
+      const [frame] = parseFrames(body).concat(plain)
       if (!frame) throw new Error(`No data from tool ${tool}`)
       if (frame.error) throw new Error(`MCP error on ${tool}: ${frame.error.message}`)
       return unwrap(frame.result, tool)
@@ -120,14 +133,25 @@ async function openHttpSession(url: string): Promise<McpSession> {
 }
 
 const SSE_TIMEOUT_MS = 45_000
+/** Connecting and receiving the POST endpoint should take seconds, not minutes. */
+const SSE_CONNECT_MS = 20_000
 
 async function openSseSession(url: string): Promise<McpSession> {
   const controller = new AbortController()
-  const res = await fetch(url, { headers: { Accept: 'text/event-stream' }, signal: controller.signal })
-  if (!res.ok || !res.body) {
-    controller.abort()
-    throw new Error(`MCP SSE connect failed (${res.status})`)
+  const connectTimer = setTimeout(() => controller.abort(new Error('MCP SSE connect timed out')), SSE_CONNECT_MS)
+  try {
+    return await setupSse(url, controller)
+  } catch (err) {
+    controller.abort() // never leave the stream open when setup fails
+    throw err
+  } finally {
+    clearTimeout(connectTimer)
   }
+}
+
+async function setupSse(url: string, controller: AbortController): Promise<McpSession> {
+  const res = await fetch(url, { headers: { Accept: 'text/event-stream' }, signal: controller.signal })
+  if (!res.ok || !res.body) throw new Error(`MCP SSE connect failed (${res.status})`)
 
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
@@ -136,7 +160,12 @@ async function openSseSession(url: string): Promise<McpSession> {
   let buffer = ''
   let consumed = 0
   let endpointResolve: (v: string) => void = () => {}
-  const endpointReady = new Promise<string>(r => (endpointResolve = r))
+  let endpointReject: (e: Error) => void = () => {}
+  const endpointReady = new Promise<string>((resolve, reject) => {
+    endpointResolve = resolve
+    endpointReject = reject
+  })
+  controller.signal.addEventListener('abort', () => endpointReject(new Error('MCP SSE connect timed out')), { once: true })
 
   // Single reader loop: resolves the endpoint event, then dispatches replies by id.
   ;(async () => {
@@ -146,7 +175,8 @@ async function openSseSession(url: string): Promise<McpSession> {
         if (done) break
         buffer += decoder.decode(value, { stream: true })
 
-        const endpointMatch = buffer.match(/event:\s*endpoint\s*\ndata:\s*(.+)/)
+        // Only a complete line: a chunk may end mid-URL.
+        const endpointMatch = buffer.match(/event:\s*endpoint\s*\r?\ndata:\s*([^\r\n]+)\r?\n/)
         if (endpointMatch) endpointResolve(endpointMatch[1].trim())
 
         // Only dispatch frames we have not already handled.
@@ -163,8 +193,9 @@ async function openSseSession(url: string): Promise<McpSession> {
         consumed += boundary + 2
       }
     } catch {
-      // Stream closed or aborted — any still-pending calls time out below.
+      // Stream closed or aborted.
     } finally {
+      endpointReject(new Error('MCP stream closed before it was ready'))
       for (const waiter of pending.values()) waiter.reject(new Error('MCP stream closed'))
       pending.clear()
     }
@@ -173,8 +204,16 @@ async function openSseSession(url: string): Promise<McpSession> {
   const endpoint = await endpointReady
   const postUrl = endpoint.startsWith('http') ? endpoint : new URL(url).origin + endpoint
 
-  const post = (body: unknown) =>
-    fetch(postUrl, { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body) })
+  const post = async (body: unknown) => {
+    const r = await fetch(postUrl, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(SSE_CONNECT_MS),
+    })
+    if (!r.ok) throw new Error(`HTTP ${r.status} from MCP: ${(await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 200)}`)
+    await r.body?.cancel().catch(() => {})
+  }
 
   await post({
     jsonrpc: '2.0',
@@ -189,15 +228,21 @@ async function openSseSession(url: string): Promise<McpSession> {
   return {
     async call(tool, args = {}) {
       const id = nextId++
+      let timer: ReturnType<typeof setTimeout> | undefined
       const reply = new Promise<any>((resolve, reject) => {
         pending.set(id, { resolve, reject })
-        setTimeout(() => {
+        timer = setTimeout(() => {
           if (pending.delete(id)) reject(new Error(`Timed out waiting for tool ${tool}`))
         }, Math.max(SSE_TIMEOUT_MS, longScope.getStore() ?? 0))
       })
-
-      await post({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: tool, arguments: args } })
-      return unwrap(await reply, tool)
+      reply.catch(() => {}) // handled below; avoids an unhandled rejection if post() throws first
+      try {
+        await post({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: tool, arguments: args } })
+        return unwrap(await reply, tool)
+      } finally {
+        pending.delete(id)
+        clearTimeout(timer)
+      }
     },
     close() {
       controller.abort()
@@ -209,7 +254,12 @@ async function openSseSession(url: string): Promise<McpSession> {
  * Rate limits and blips that are worth another try. HeyReach reports its 429s
  * inside a 200 response as a tool error ("…status code 429 (TooManyRequests)").
  */
-const TRANSIENT = /429|too ?many ?requests|rate.?limit|timed? ?out|timeout|ECONNRESET|ETIMEDOUT|fetch failed|socket hang up|50[234]|No data from tool|Empty content/i
+const TRANSIENT = /\b429\b|too ?many ?requests|rate.?limit|timed? ?out|timeout|ECONNRESET|ETIMEDOUT|fetch failed|socket hang up|\b50[234]\b|No data from tool|Empty content/i
+
+/** True for rate limits, timeouts and network blips (worth another try later). */
+export function isTransient(err: unknown): boolean {
+  return TRANSIENT.test(err instanceof Error ? err.message : String(err))
+}
 
 const RETRY_DELAYS_MS = [700, 1600, 3500]
 

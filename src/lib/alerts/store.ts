@@ -47,6 +47,45 @@ export async function claim(key: string, ttlSeconds: number): Promise<boolean> {
   return true
 }
 
+/**
+ * How long a claim holds before the Slack post is confirmed. If the function
+ * dies mid-post (timeout, crash), the hold lapses and a retry can post the
+ * lead, instead of it being marked "announced" for months without a message.
+ */
+export const PENDING_CLAIM_SECONDS = 180
+
+/** Marks a pending claim as done for `ttlSeconds` (after the Slack post succeeded). */
+export async function confirm(key: string, ttlSeconds: number): Promise<void> {
+  await markAll([key], ttlSeconds)
+}
+
+/**
+ * Increments a counter that expires `ttlSeconds` after its first hit; returns
+ * the new count. Used for rate limits (login attempts, AI requests).
+ */
+export async function hit(key: string, ttlSeconds: number): Promise<number> {
+  if (storeConfigured()) {
+    const n = Number((await redis<{ result: number }>('', ['INCR', key])).result ?? 0)
+    if (n === 1) await redis('', ['EXPIRE', key, ttlSeconds])
+    return n
+  }
+  const now = Date.now()
+  const cur = COUNTERS.get(key)
+  const next = cur && cur.until > now ? { n: cur.n + 1, until: cur.until } : { n: 1, until: now + ttlSeconds * 1000 }
+  COUNTERS.set(key, next)
+  if (COUNTERS.size > 10_000) for (const [k, v] of COUNTERS) if (v.until < now) COUNTERS.delete(k)
+  return next.n
+}
+
+/** Current count of a `hit()` counter (0 when absent or expired). */
+export async function count(key: string): Promise<number> {
+  if (storeConfigured()) return Number((await redis<{ result: string | null }>('', ['GET', key])).result ?? 0)
+  const cur = COUNTERS.get(key)
+  return cur && cur.until > Date.now() ? cur.n : 0
+}
+
+const COUNTERS = new Map<string, { n: number; until: number }>()
+
 /** Frees a claimed key, e.g. after the Slack post failed, so a retry can post it. */
 export async function release(key: string): Promise<void> {
   if (storeConfigured()) await redis('', ['DEL', key])
@@ -64,7 +103,12 @@ export async function markAll(keys: string[], ttlSeconds: number): Promise<void>
   if (keys.length === 0) return
   if (storeConfigured()) {
     for (let i = 0; i < keys.length; i += 500) {
-      await redis('/pipeline', keys.slice(i, i + 500).map(k => ['SET', k, '1', 'EX', ttlSeconds]))
+      const res = await redis<{ result?: unknown; error?: string }[]>(
+        '/pipeline',
+        keys.slice(i, i + 500).map(k => ['SET', k, '1', 'EX', ttlSeconds]),
+      )
+      const failed = Array.isArray(res) ? res.find(r => r?.error) : undefined
+      if (failed) throw new Error(`Redis error: ${failed.error}`)
     }
     return
   }

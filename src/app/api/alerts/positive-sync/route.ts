@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { safeEqual } from '@/lib/clients'
 import { redact } from '@/lib/authorize'
 import { slackConfigured } from '@/lib/alerts/slack'
 import { storeConfigured } from '@/lib/alerts/store'
@@ -41,7 +42,7 @@ async function run(req: NextRequest) {
  */
 export async function GET(req: NextRequest) {
   const secret = process.env.CRON_SECRET?.trim()
-  if (!secret || req.headers.get('authorization') !== `Bearer ${secret}`) {
+  if (!secret || !safeEqual(req.headers.get('authorization') ?? '', `Bearer ${secret}`)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
   return run(req)

@@ -29,6 +29,8 @@ export interface ChatOptions {
   maxTokens?: number
   temperature?: number
   timeoutMs?: number
+  /** Epoch ms by which the whole fallthrough must finish (set internally). */
+  deadline?: number
 }
 
 export interface ChatResult {
@@ -125,45 +127,75 @@ async function callProvider(p: ProviderConfig, opts: ChatOptions): Promise<ChatR
         ...(reasoning && p.id !== 'ollama' ? { reasoning_effort: 'low' } : {}),
         ...(opts.json ? { response_format: { type: 'json_object' } } : {}),
       }),
-      signal: AbortSignal.timeout(opts.timeoutMs ?? (p.local ? 120_000 : 30_000)),
+      signal: AbortSignal.timeout(Math.min(opts.timeoutMs ?? (p.local ? 120_000 : 30_000), remainingMs(opts))),
     })
   } catch (err) {
     throw new ProviderError(`${p.id}: ${err instanceof Error ? err.message : 'unreachable'}`, true)
   }
   if (!res.ok) {
     const detail = (await res.text().catch(() => '')).slice(0, 200)
-    throw new ProviderError(`${p.id} ${res.status}: ${detail}`, res.status === 429 || res.status >= 500 || res.status === 404)
+    // Every provider failure falls through to the next one: a revoked key (401),
+    // an unpaid account (402) or a missing model (404) are all provider-specific.
+    throw new ProviderError(`${p.id} ${res.status}: ${detail}`, true)
   }
-  const data = (await res.json()) as { choices?: { message?: { content?: string } }[]; model?: string }
+  const data = (await res.json().catch(() => ({}))) as { choices?: { message?: { content?: string } }[]; model?: string }
   const text = stripThinking(data.choices?.[0]?.message?.content ?? '')
   if (!text) throw new ProviderError(`${p.id}: empty answer`, true)
   return { text, provider: p.id, model: data.model ?? p.model }
 }
 
-/** One chat completion from the first provider that answers. */
-export async function chat(opts: ChatOptions): Promise<ChatResult> {
+/** All providers together must answer within this, below the 60s route limit. */
+const TOTAL_BUDGET_MS = 50_000
+
+function remainingMs(opts: ChatOptions): number {
+  return Math.max(1_000, (opts.deadline ?? Date.now() + TOTAL_BUDGET_MS) - Date.now())
+}
+
+type Attempt<T> = (p: ProviderConfig, opts: ChatOptions) => Promise<T>
+
+async function firstAnswer<T>(opts: ChatOptions, attempt: Attempt<T>): Promise<T> {
   const providers = configuredProviders()
   if (providers.length === 0) {
     throw new Error('No AI provider configured: set GROQ_API_KEY (or OPENROUTER_API_KEY, or run Ollama locally)')
   }
+  const deadline = Date.now() + Math.min(opts.timeoutMs ? opts.timeoutMs * providers.length : TOTAL_BUDGET_MS, TOTAL_BUDGET_MS)
   const errors: string[] = []
   for (const p of providers) {
+    if (Date.now() > deadline - 1_000) break
     try {
-      return await callProvider(p, opts)
+      return await attempt(p, { ...opts, deadline })
     } catch (err) {
       errors.push(err instanceof Error ? err.message : String(err))
-      if (err instanceof ProviderError && !err.retryable) break
     }
   }
-  throw new Error(`AI request failed (${errors.join(' | ')})`)
+  throw new Error(`AI request failed (${errors.join(' | ') || 'out of time'})`)
 }
 
-/** Chat that must return a JSON object; tolerates prose or code fences around it. */
-export async function chatJson<T>(opts: ChatOptions): Promise<{ data: T } & Omit<ChatResult, 'text'>> {
-  const result = await chat({ ...opts, json: true })
-  const raw = result.text.replace(/^```(?:json)?\s*|\s*```$/g, '')
+/** One chat completion from the first provider that answers. */
+export function chat(opts: ChatOptions): Promise<ChatResult> {
+  return firstAnswer(opts, callProvider)
+}
+
+function parseJsonObject<T>(text: string, provider: string): T {
+  const raw = text.replace(/^```(?:json)?\s*|\s*```$/g, '')
   const start = raw.indexOf('{')
   const end = raw.lastIndexOf('}')
-  if (start === -1 || end <= start) throw new Error(`${result.provider} did not return JSON`)
-  return { data: JSON.parse(raw.slice(start, end + 1)) as T, provider: result.provider, model: result.model }
+  if (start === -1 || end <= start) throw new ProviderError(`${provider} did not return JSON`, true)
+  try {
+    return JSON.parse(raw.slice(start, end + 1)) as T
+  } catch {
+    throw new ProviderError(`${provider} returned malformed JSON`, true)
+  }
+}
+
+/**
+ * Chat that must return a JSON object; tolerates prose or code fences around
+ * it. A provider that answers with broken JSON counts as failed, so the next
+ * provider is tried.
+ */
+export function chatJson<T>(opts: ChatOptions): Promise<{ data: T } & Omit<ChatResult, 'text'>> {
+  return firstAnswer({ ...opts, json: true }, async (p, o) => {
+    const result = await callProvider(p, o)
+    return { data: parseJsonObject<T>(result.text, result.provider), provider: result.provider, model: result.model }
+  })
 }
