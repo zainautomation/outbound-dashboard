@@ -95,7 +95,9 @@ export function parsePositive(provider: WebhookProvider, body: Json): PositiveEv
   const last = pick(body, ['last_name', 'lastName', 'lead_last_name'])
   const email = pick(body, ['lead_email', 'email', 'email_address', 'emailAddress', 'to_email'])
   const company = pick(body, ['company_name', 'companyName', 'company'])
-  const title = pick(body, ['job_title', 'jobTitle', 'position', 'headline'])
+  // "position" can also be a sequence step number: a title is never purely numeric.
+  const titleRaw = pick(body, ['job_title', 'jobTitle', 'position', 'headline'])
+  const title = titleRaw && !/^\d+$/.test(titleRaw) ? titleRaw : undefined
   const nested = (key: string) => (body[key] && typeof body[key] === 'object' ? (body[key] as Json) : undefined)
   // HeyReach nests the campaign as { campaign: { name } }; a bare "name" elsewhere could be anything.
   const campaign = pick(body, ['campaign_name', 'campaignName']) ?? pick(nested('campaign'), ['name'], 0)
@@ -168,14 +170,24 @@ export const ANNOUNCED_TTL_SECONDS = 180 * 24 * 60 * 60
  * (linkedin.com/in/<slug>), falling back to the name only when neither side
  * carries a profile URL.
  */
-export function announcedKey(clientId: string, ev: Pick<PositiveEvent, 'channel' | 'email' | 'lead' | 'profileUrl'>): string {
+/** Names the platforms fall back to when a lead has none: never an identity. */
+const PLACEHOLDER_NAMES = /^(a lead|lead|linkedin lead|unknown|)$/i
+
+export function announcedKey(
+  clientId: string,
+  ev: Pick<PositiveEvent, 'channel' | 'email' | 'lead' | 'profileUrl' | 'reply' | 'campaign'>,
+): string {
   const slug = linkedinSlug(ev.profileUrl)
+  const name = ev.lead.trim().toLowerCase().replace(/\s+/g, ' ')
   const id =
     ev.channel === 'email' && ev.email
       ? ev.email.trim().toLowerCase()
       : slug
         ? `in/${slug}`
-        : ev.lead.trim().toLowerCase().replace(/\s+/g, ' ')
+        : !PLACEHOLDER_NAMES.test(name)
+          ? name
+          : // No identity at all: key on the content, so unrelated anonymous leads never share a key.
+            `anon:${createHmac('sha256', 'anon').update(`${ev.campaign ?? ''}\n${ev.reply ?? ''}`).digest('hex').slice(0, 24)}`
   return `pos:${clientId}:${ev.channel}:${id}`
 }
 
@@ -220,7 +232,8 @@ export function positiveMessage(
         .join('\n')
     : ''
   return {
-    text: `Positive reply for ${clientName}: ${ev.lead}${ev.company ? ` (${ev.company})` : ''}`,
+    // The fallback text is shown in notifications: escape it like the blocks (no <!channel> from a lead).
+    text: `Positive reply for ${esc(clientName, 100)}: ${esc(ev.lead, 150)}${ev.company ? ` (${esc(ev.company, 150)})` : ''}`,
     blocks: [
       section(`:tada: *Positive reply · ${esc(clientName)}*\n*${who}*${ev.email ? `\n${esc(ev.email)}` : ''}`),
       ...(quote ? [section(quote)] : []),
@@ -252,7 +265,7 @@ export const PLAN_LAPSED = /\b402\b|payment required|active paid plan|subscripti
 export function planLapsedMessage(clientName: string, source: string, error: string, dashboardUrl: string): SlackMessage {
   const what = source === 'linkedin' ? 'LinkedIn (HeyReach)' : 'email platform'
   return {
-    text: `${clientName}: ${what} plan is not active, so positive replies cannot be read`,
+    text: `${esc(clientName, 100)}: ${what} plan is not active, so positive replies cannot be read`,
     blocks: [
       section(
         `:warning: *${esc(clientName)} · ${what} plan is not active*\nThe platform refuses every request (${esc(error.slice(0, 200))}).\nNo positive replies, stats or webhooks work for this client until the plan is renewed.`,

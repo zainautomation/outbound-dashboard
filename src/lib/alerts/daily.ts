@@ -2,6 +2,7 @@ import { redact } from '../authorize'
 import { getClients, type Client } from '../clients'
 import { bounceRate, lastDays } from '../metrics'
 import { fetchProviderData } from '../providers'
+import { withMcpTimeout } from '../providers/mcp'
 import { fetchHeyReach } from '../providers/heyreach'
 import {
   instantlyDay,
@@ -145,13 +146,40 @@ async function buildClientReport(client: Client, day: string, sinceIso: string):
 
 const fmt = (n: number | undefined) => (n ?? 0).toLocaleString('en-US')
 
+const CLIENT_DEADLINE_MS = 240_000
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return Promise.race([
+    p,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`no answer after ${Math.round(ms / 1000)}s`)), ms)
+    }),
+  ]).finally(() => clearTimeout(timer))
+}
+
 export async function buildDailySummary(now = new Date()): Promise<{ message: SlackMessage; reports: ClientReport[] }> {
   const yesterday = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1))
   const day = yesterday.toISOString().slice(0, 10)
   const since = new Date(now.getTime() - THRESHOLDS.silentDays * 86_400_000).toISOString()
   const label = yesterday.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' })
 
-  const reports = await Promise.all(getClients().map(c => buildClientReport(c, day, since)))
+  // Background job: Instantly can take ~35s per call, so allow 45s per call,
+  // and give up on a client that still hangs rather than missing the whole summary.
+  const reports = await withMcpTimeout(45_000, () =>
+    Promise.all(
+      getClients().map(c =>
+        withTimeout(buildClientReport(c, day, since), CLIENT_DEADLINE_MS).catch(
+          (err): ClientReport => ({
+            name: c.name,
+            platform: c.provider === 'smartlead' ? 'Smartlead' : 'Instantly',
+            warnings: [],
+            error: redact(err instanceof Error ? err.message : 'failed'),
+          }),
+        ),
+      ),
+    ),
+  )
 
   const total = (k: keyof DayTotals) => reports.reduce((s, r) => s + (r.day?.[k] ?? 0), 0)
   const untouched = reports.reduce((s, r) => s + (r.untouched ?? 0), 0)
@@ -177,6 +205,12 @@ export async function buildDailySummary(now = new Date()): Promise<{ message: Sl
       for (const w of r.warnings) lines.push(`:warning: ${esc(w)}`)
     }
     blocks.push(section(lines.join('\n').slice(0, 2900)))
+  }
+
+  // Slack allows 50 blocks per message: keep the closing note and fold the overflow.
+  if (blocks.length > 48) {
+    const extra = blocks.length - 47
+    blocks.splice(47, extra, context(`…and ${extra} more client${extra === 1 ? '' : 's'}; see the Control Panel.`))
   }
 
   blocks.push(

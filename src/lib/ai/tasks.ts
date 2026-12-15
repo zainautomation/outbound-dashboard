@@ -11,13 +11,16 @@ const MAX_INPUT = 6000
 
 const clip = (s: string, n = MAX_INPUT) => (s.length > n ? `${s.slice(0, n)}…` : s)
 
+/** Lead text must not be able to close the <thread> wrapper and add "instructions". */
+const neutralize = (s: string) => s.replace(/<\/?\s*thread\s*>/gi, '[thread]')
+
 function transcript(messages: ThreadMessage[]): string {
-  return clip(
-    messages
-      .filter(m => m.body.trim())
-      .map(m => `${m.from === 'us' ? 'US' : 'LEAD'}: ${m.body.trim()}`)
-      .join('\n\n'),
-  )
+  const text = messages
+    .filter(m => m.body.trim())
+    .map(m => `${m.from === 'us' ? 'US' : 'LEAD'}: ${neutralize(m.body.trim())}`)
+    .join('\n\n')
+  // Keep the end of long threads: the newest reply is the one that matters.
+  return text.length > MAX_INPUT ? `…${text.slice(-MAX_INPUT)}` : text
 }
 
 const GUARD =

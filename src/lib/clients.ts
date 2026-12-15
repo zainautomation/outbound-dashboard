@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'crypto'
 import { detectProvider, isProviderId } from './providers'
 import type { ClientSummary, ProviderId } from './types'
 
@@ -69,11 +70,27 @@ export function getAdminCredentials(): { username: string; password: string } | 
   return username && password ? { username, password } : null
 }
 
+/** Constant-time string comparison (hashing first makes the lengths equal). */
+export function safeEqual(a: string, b: string): boolean {
+  const ha = createHash('sha256').update(String(a)).digest()
+  const hb = createHash('sha256').update(String(b)).digest()
+  return timingSafeEqual(ha, hb)
+}
+
 export function isAdmin(username: string, password: string): boolean {
   const admin = getAdminCredentials()
-  return admin !== null && username === admin.username && password === admin.password
+  if (admin === null) return false
+  const userOk = safeEqual(username, admin.username)
+  const passOk = safeEqual(password, admin.password)
+  return userOk && passOk
 }
 
 export function findClientByCredentials(username: string, password: string): Client | null {
-  return getClients().find(c => c.username === username && c.password === password) ?? null
+  let match: Client | null = null
+  for (const c of getClients()) {
+    const userOk = safeEqual(username, c.username)
+    const passOk = safeEqual(password, c.password)
+    if (userOk && passOk && !match) match = c
+  }
+  return match
 }

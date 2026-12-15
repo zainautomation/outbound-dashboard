@@ -79,6 +79,7 @@ export function fetchInstantlyThreads(mcpUrl: string, campaignNames: Map<string,
         for (let page = 0; page < maxPages; page++) {
           const res = await call<Page<T>>(tool, { ...args, limit: 100, ...(after ? { starting_after: after } : {}) })
           all.push(...(res.items ?? []))
+          if (res.next_starting_after === after) break // cursor not advancing
           after = res.next_starting_after
           if (!after || (res.items ?? []).length === 0) break
         }
@@ -176,16 +177,25 @@ export function fetchSmartleadThreads(mcpUrl: string): Promise<PositiveThread[]>
       const names = new Map(positive.map(c => [c.id, c.name]))
 
       const items: SmartleadInboxItem[] = []
-      for (let page = 0; page < SMARTLEAD_MAX_PAGES; page++) {
-        const res = await call<{ items?: SmartleadInboxItem[] }>('fetch_master_inbox_replies', {
-          offset: page * SMARTLEAD_PAGE,
-          limit: SMARTLEAD_PAGE,
-          fetch_message_history: true,
-          filters: { leadCategories: { categoryIdsIn: positive.map(c => c.id).slice(0, 10) } },
-        })
-        const batch = res.items ?? []
-        items.push(...batch)
-        if (batch.length < SMARTLEAD_PAGE) break
+      const seenItems = new Set<string>()
+      const itemKey = (it: SmartleadInboxItem) => String(it.email_lead_map_id)
+      // The filter takes at most 10 categories: query them in groups of 10.
+      const ids = positive.map(c => c.id)
+      for (let g = 0; g < ids.length; g += 10) {
+        for (let page = 0; page < SMARTLEAD_MAX_PAGES; page++) {
+          const res = await call<{ items?: SmartleadInboxItem[] }>('fetch_master_inbox_replies', {
+            offset: page * SMARTLEAD_PAGE,
+            limit: SMARTLEAD_PAGE,
+            fetch_message_history: true,
+            filters: { leadCategories: { categoryIdsIn: ids.slice(g, g + 10) } },
+          })
+          const batch = res.items ?? []
+          // Stop if the server ignores `offset` and returns the same page again.
+          const fresh = batch.filter(it => !seenItems.has(itemKey(it)))
+          for (const it of fresh) seenItems.add(itemKey(it))
+          items.push(...fresh)
+          if (batch.length < SMARTLEAD_PAGE || fresh.length === 0) break
+        }
       }
 
       return items.map(item => {
@@ -247,7 +257,7 @@ export function fetchHeyReachThreads(mcpUrl: string): Promise<PositiveThread[]> 
         )
         const batch = res.items ?? []
         all.push(...batch)
-        if (batch.length < HEYREACH_PAGE || all.length >= num(res.totalCount)) break
+        if (batch.length < HEYREACH_PAGE || (res.totalCount !== undefined && all.length >= num(res.totalCount))) break
       }
 
       return all.flatMap(conv => {

@@ -18,6 +18,20 @@
  * function reuses it across requests.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
+
+/**
+ * Background jobs (the positive-reply safety net) must see what the platform
+ * says now, not a cached or stale copy, and must not join a page's in-flight
+ * fetch (which runs with the page's shorter timeouts). Inside this scope,
+ * `cached()` always calls the platform; a good answer still refreshes the cache.
+ */
+const freshScope = new AsyncLocalStorage<true>()
+
+export function withFreshData<T>(fn: () => Promise<T>): Promise<T> {
+  return freshScope.run(true, fn)
+}
+
 interface Entry<T> {
   value?: T
   storedAt: number
@@ -42,6 +56,14 @@ export async function cached<T>(key: string, opts: Options, fetcher: () => Promi
   const { ttlMs, staleMs, errorTtlMs = 60_000 } = opts
   const entry = (entries.get(key) as Entry<T> | undefined) ?? { storedAt: 0 }
   entries.set(key, entry)
+
+  if (freshScope.getStore()) {
+    const value = await fetcher()
+    entry.value = value
+    entry.storedAt = Date.now()
+    entry.error = undefined
+    return value
+  }
   const now = Date.now()
   const age = now - entry.storedAt
 
@@ -51,7 +73,7 @@ export async function cached<T>(key: string, opts: Options, fetcher: () => Promi
     const stuck = entry.inflightSince !== undefined && now - entry.inflightSince > INFLIGHT_MAX_MS
     if (entry.inflight && !stuck) return entry.inflight
     entry.inflightSince = now
-    entry.inflight = fetcher()
+    const p: Promise<T> = fetcher()
       .then(value => {
         entry.value = value
         entry.storedAt = Date.now()
@@ -65,15 +87,21 @@ export async function cached<T>(key: string, opts: Options, fetcher: () => Promi
         throw err
       })
       .finally(() => {
-        entry.inflight = undefined
-        entry.inflightSince = undefined
+        // A "stuck" fetch that finally settles must not clear a newer one.
+        if (entry.inflight === p) {
+          entry.inflight = undefined
+          entry.inflightSince = undefined
+        }
       })
-    return entry.inflight
+    entry.inflight = p
+    return p
   }
 
   // Stale but usable: answer now, refresh behind the scenes.
   if (entry.value !== undefined && age < staleMs) {
-    refresh().catch(() => {})
+    // After a failure, wait errorTtlMs before trying again instead of hammering a failing platform.
+    const failedRecently = entry.errorAt !== undefined && now - entry.errorAt < errorTtlMs
+    if (!failedRecently) refresh().catch(() => {})
     return entry.value
   }
 

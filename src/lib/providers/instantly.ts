@@ -75,6 +75,8 @@ export async function fetchInstantly(mcpUrl: string): Promise<ProviderData> {
           ...(after ? { starting_after: after } : {}),
         })
         all.push(...(res.items ?? []))
+        // A cursor that does not advance would repeat the same page until MAX_PAGES.
+        if (res.next_starting_after === after) break
         after = res.next_starting_after
         if (!after || (res.items ?? []).length === 0) break
       }
