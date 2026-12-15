@@ -137,3 +137,39 @@ export async function getJson<T>(key: string): Promise<T | null> {
 }
 
 const JSON_MEMORY = new Map<string, string>()
+
+/** Prepends a JSON value to a capped list (newest first). Memory fallback without Redis. */
+export async function pushList(key: string, value: unknown, max: number, ttlSeconds: number): Promise<void> {
+  const raw = JSON.stringify(value)
+  if (storeConfigured()) {
+    const res = await redis<{ error?: string }[]>('/pipeline', [
+      ['LPUSH', key, raw],
+      ['LTRIM', key, 0, max - 1],
+      ['EXPIRE', key, ttlSeconds],
+    ])
+    const failed = Array.isArray(res) ? res.find(r => r?.error) : undefined
+    if (failed) throw new Error(`Redis error: ${failed.error}`)
+    return
+  }
+  const list = LIST_MEMORY.get(key) ?? []
+  list.unshift(raw)
+  LIST_MEMORY.set(key, list.slice(0, max))
+}
+
+/** The newest `n` values of a pushList() list. */
+export async function readList<T>(key: string, n: number): Promise<T[]> {
+  const raws = storeConfigured()
+    ? ((await redis<{ result: string[] | null }>('', ['LRANGE', key, 0, n - 1])).result ?? [])
+    : (LIST_MEMORY.get(key) ?? []).slice(0, n)
+  const out: T[] = []
+  for (const raw of raws) {
+    try {
+      out.push(JSON.parse(raw) as T)
+    } catch {
+      /* skip a corrupt entry */
+    }
+  }
+  return out
+}
+
+const LIST_MEMORY = new Map<string, string[]>()

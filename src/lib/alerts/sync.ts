@@ -8,6 +8,7 @@ import type { PositiveThread } from '../types'
 import { summarizeForSlack } from './ai-summary'
 import { recordRegister, recordSync } from './health'
 import { deliverPositive } from './notify'
+import { addToFeed, feedConfigured, warningFeedItem } from './feed'
 import { ANNOUNCED_TTL_SECONDS, PLAN_LAPSED, announcedKey, planLapsedMessage, type PositiveEvent } from './positive'
 import { registerClientWebhooks, type RegisterResult } from './register'
 import { SlackError, postToSlack, slackConfigured } from './slack'
@@ -116,7 +117,15 @@ async function warnPlanLapsed(client: Client, source: string, error: string, das
       ? sendWhatsApp(`⚠️ *${client.name} · ${what} plan is not active*\nNo positive replies, stats or webhooks work for this client until the plan is renewed.\n${dashboardUrl}`)
       : Promise.resolve({ sent: 0, failed: [] }),
   ])
-  if (!slackOk && wa.sent === 0) await release(key).catch(() => {})
+  const inApp = feedConfigured()
+    ? await addToFeed(
+        warningFeedItem(client, `${what === 'email platform' ? 'Email platform' : what} plan is not active`, 'No positive replies, stats or webhooks work for this client until the plan is renewed.'),
+      ).then(
+        () => true,
+        () => false,
+      )
+    : false
+  if (!slackOk && wa.sent === 0 && !inApp) await release(key).catch(() => {})
 }
 
 async function syncClient(

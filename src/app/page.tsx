@@ -27,6 +27,13 @@ import type {
   RepliesData,
   Session,
 } from '@/lib/types'
+import {
+  NotificationBell,
+  NotificationPanel,
+  NotificationToasts,
+  useNotifications,
+  type FeedItem,
+} from './notifications'
 
 const SYNC_SECONDS = 30
 const TREND_DAYS = 30
@@ -132,6 +139,18 @@ export default function Home() {
   const isOverview = signedIn?.role === 'admin' && selectedClient === ALL_CLIENTS
   const data = workspaces[selectedClient] ?? null
 
+  /** In-app alerts (bell, pop-ups, sound, desktop notifications). */
+  const [notifOpen, setNotifOpen] = useState(false)
+  const notifications = useNotifications(signedIn?.username ?? null, openNotification)
+  function openNotification(item: FeedItem) {
+    if (item.kind === 'positive') {
+      setRepliesClient(item.clientId)
+      setRepliesOpen(true)
+    } else {
+      selectClient(item.clientId)
+    }
+  }
+
   /** Lands a session on the route in the URL, or its natural home page. */
   const enter = useCallback((auth: Session) => {
     const route = readRoute()
@@ -191,6 +210,7 @@ export default function Home() {
     setSelectedClient(ALL_CLIENTS)
     setView('overview')
     setRepliesOpen(false)
+    setNotifOpen(false)
   }
 
   function selectClient(id: string) {
@@ -294,6 +314,7 @@ export default function Home() {
     hasLinkedIn,
     onLogout: logout,
     onOpenReplies: () => openReplies(),
+    bell: <NotificationBell state={notifications} onClick={() => setNotifOpen(true)} />,
   }
 
   /** Opens the replies panel on the current workspace; from All clients, on the busiest healthy one. */
@@ -345,6 +366,9 @@ export default function Home() {
           onClientChange={setRepliesClient}
         />
       )}
+
+      <NotificationPanel state={notifications} open={notifOpen} onClose={() => setNotifOpen(false)} onOpen={openNotification} />
+      <NotificationToasts state={notifications} onOpen={openNotification} />
     </div>
     </RepliesAction.Provider>
   )
@@ -471,6 +495,8 @@ interface NavProps {
   onLogout: () => void
   /** Opens the positive-replies panel; undefined on the all-clients view. */
   onOpenReplies?: () => void
+  /** The notifications bell (unread badge). */
+  bell?: React.ReactNode
 }
 
 function workspaceViews(hasLinkedIn: boolean): { id: View; label: string }[] {
@@ -483,7 +509,7 @@ function workspaceViews(hasLinkedIn: boolean): { id: View; label: string }[] {
   ]
 }
 
-function Sidebar({ session, clients, selectedClient, onSelectClient, view, onView, hasLinkedIn, onLogout, onOpenReplies }: NavProps) {
+function Sidebar({ session, clients, selectedClient, onSelectClient, view, onView, hasLinkedIn, onLogout, onOpenReplies, bell }: NavProps) {
   const admin = session.role === 'admin'
   const current = clients.find(c => c.id === selectedClient)
 
@@ -491,8 +517,9 @@ function Sidebar({ session, clients, selectedClient, onSelectClient, view, onVie
     <aside
       className="hidden lg:flex w-[256px] flex-shrink-0 flex-col sticky top-0 h-screen"
       style={{ background: 'var(--navy)' }}>
-      <div className="px-6 pt-6 pb-5">
+      <div className="pl-6 pr-4 pt-6 pb-5 flex items-center justify-between">
         <Logo height={22} tone="light" />
+        {bell}
       </div>
 
       <div className="mx-4 mb-4">
@@ -687,7 +714,7 @@ function NavItem({
   )
 }
 
-function MobileNav({ session, clients, selectedClient, onSelectClient, view, onView, hasLinkedIn, onLogout, onOpenReplies }: NavProps) {
+function MobileNav({ session, clients, selectedClient, onSelectClient, view, onView, hasLinkedIn, onLogout, onOpenReplies, bell }: NavProps) {
   const admin = session.role === 'admin'
   const current = clients.find(c => c.id === selectedClient)
 
@@ -711,9 +738,10 @@ function MobileNav({ session, clients, selectedClient, onSelectClient, view, onV
             ))}
           </select>
         )}
+        <div className={admin ? '' : 'ml-auto'}>{bell}</div>
         <button
           onClick={onLogout}
-          className={`${admin ? '' : 'ml-auto '}text-[12.5px] px-3 py-1.5 rounded-lg border`}
+          className="text-[12.5px] px-3 py-1.5 rounded-lg border"
           style={{ borderColor: 'var(--on-navy-line)', color: '#fff' }}>
           Sign out
         </button>
