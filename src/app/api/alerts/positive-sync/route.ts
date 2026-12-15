@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { safeEqual } from '@/lib/clients'
 import { redact } from '@/lib/authorize'
-import { slackConfigured } from '@/lib/alerts/slack'
+import { anyChannelConfigured } from '@/lib/alerts/notify'
 import { storeConfigured } from '@/lib/alerts/store'
 import { syncPositiveReplies } from '@/lib/alerts/sync'
 import { readSession } from '@/lib/session'
@@ -16,7 +16,7 @@ function origin(req: NextRequest): string {
 }
 
 async function run(req: NextRequest) {
-  if (!slackConfigured()) return NextResponse.json({ error: 'SLACK_WEBHOOK_URL is not set' }, { status: 503 })
+  if (!anyChannelConfigured()) return NextResponse.json({ error: 'No alert channel: set SLACK_WEBHOOK_URL or WhatsApp' }, { status: 503 })
   if (!storeConfigured()) {
     return NextResponse.json(
       { error: 'Redis is not configured (KV_REST_API_URL / KV_REST_API_TOKEN): add Upstash Redis in Vercel → Storage' },
