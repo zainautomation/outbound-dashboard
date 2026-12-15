@@ -167,6 +167,21 @@ or primary when Slack is not configured. Plan-lapse warnings go to the team
 numbers only. Admin: **Send WhatsApp test** (`POST /api/alerts/whatsapp-test`)
 and a WhatsApp line in Alert health.
 
+### In-app alerts (bell, pop-ups, sound, desktop notifications)
+
+The dashboard is its own alert channel, WhatsApp-Web style. `deliverPositive()`
+also pushes each positive reply onto one capped Redis list (`alerts:feed`, 200
+items, 30 days; `src/lib/alerts/feed.ts`), once per lead (`feed:` +
+announcedKey). Plan-lapse warnings go there too, for admins only.
+`GET /api/notifications` returns the newest 50 the session may see (clients:
+their own positive replies; admin: everything). `src/app/notifications.tsx`
+polls it (30s visible, 2 min in the background): new items pop a toast, play a
+WebAudio chime (mutable), raise a desktop notification when the tab is in the
+background (opt-in button), and count as unread on the bell and in the tab
+title until the panel is opened (read state per user in localStorage). Needs
+Redis; with only Redis configured (no Slack/WhatsApp) the feed is the primary
+channel.
+
 ### Auth Model
 
 Two roles validated against env vars only — no database:

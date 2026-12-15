@@ -5,16 +5,19 @@ import type { PositiveEvent } from './positive'
 import { ANNOUNCED_TTL_SECONDS, positiveMessage } from './positive'
 import { postToSlack, slackConfigured } from './slack'
 import { sendWhatsApp, whatsappConfigured } from './whatsapp'
+import { addToFeed, feedConfigured, invalidateFeedCache, positiveFeedItem } from './feed'
 
 /*
- * Every channel a positive reply is announced on. Slack is the primary channel
- * when configured: its failure fails the delivery, so the lead is retried.
- * WhatsApp is best effort next to it (a bad number never blocks Slack). With
- * no Slack, WhatsApp becomes the primary channel.
+ * Every channel a positive reply is announced on: Slack, WhatsApp and the
+ * dashboard's own in-app feed (bell, pop-up, sound, desktop notification).
+ * Slack is the primary channel when configured: its failure fails the
+ * delivery, so the lead is retried. WhatsApp and the in-app feed are best
+ * effort next to it, each sent once per lead. With no Slack, the delivery
+ * succeeds when any channel got it.
  */
 
 export function anyChannelConfigured(): boolean {
-  return slackConfigured() || whatsappConfigured()
+  return slackConfigured() || whatsappConfigured() || feedConfigured()
 }
 
 const INTENT: Record<AlertSummary['intent'], string> = {
@@ -67,6 +70,7 @@ export async function deliverPositive(
 ): Promise<{ whatsapp?: { sent: number; failed: string[] } }> {
   const slack = slackConfigured()
   const whatsappPromise = whatsappConfigured() ? sendWhatsAppOnce(ev, client, dashboardUrl, ai, key) : undefined
+  const feedPromise = feedConfigured() ? addToFeedOnce(ev, client, ai, key) : undefined
 
   let slackError: unknown
   if (slack) {
@@ -77,18 +81,42 @@ export async function deliverPositive(
     }
   }
 
-  const whatsapp = whatsappPromise ? await whatsappPromise : undefined
+  const [whatsapp, inApp] = await Promise.all([whatsappPromise, feedPromise])
   if (whatsapp) {
     await recordWhatsApp(whatsapp.sent, whatsapp.failed)
     if (whatsapp.failed.length) console.error('WhatsApp alert failed for some recipients:', whatsapp.failed.join(' | '))
   }
 
   if (slackError) throw slackError
-  // Without Slack, WhatsApp is the primary channel (undefined = already sent on an earlier attempt).
-  if (!slack && whatsapp && whatsapp.sent === 0) {
-    throw new Error(`WhatsApp delivery failed (${whatsapp.failed.join(' | ') || 'no recipients configured'})`)
+  if (!slack) {
+    // undefined = that channel already had it from an earlier attempt.
+    const delivered =
+      (whatsappPromise && (whatsapp === undefined || whatsapp.sent > 0)) || (feedPromise && inApp !== false)
+    if (!delivered) {
+      throw new Error(`Alert delivery failed (${whatsapp?.failed.join(' | ') || 'no channel accepted it'})`)
+    }
   }
   return { whatsapp }
+}
+
+/** True when added, undefined when an earlier attempt already added it, false on failure. */
+async function addToFeedOnce(
+  ev: PositiveEvent,
+  client: Pick<Client, 'id' | 'name'>,
+  ai: AlertSummary | null | undefined,
+  key: string | undefined,
+): Promise<boolean | undefined> {
+  const feedKey = key ? `feed:${key}` : undefined
+  if (feedKey && !(await claim(feedKey, ANNOUNCED_TTL_SECONDS).catch(() => true))) return undefined
+  try {
+    await addToFeed(positiveFeedItem(ev, client, ai, key))
+    invalidateFeedCache()
+    return true
+  } catch (err) {
+    if (feedKey) await release(feedKey).catch(() => {})
+    console.error('In-app alert failed:', err instanceof Error ? err.message : err)
+    return false
+  }
 }
 
 async function sendWhatsAppOnce(
