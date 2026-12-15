@@ -7,9 +7,11 @@ import { fetchHeyReachThreads, fetchInstantlyThreads, fetchSmartleadThreads } fr
 import type { PositiveThread } from '../types'
 import { summarizeForSlack } from './ai-summary'
 import { recordRegister, recordSync } from './health'
-import { ANNOUNCED_TTL_SECONDS, PLAN_LAPSED, announcedKey, planLapsedMessage, positiveMessage, type PositiveEvent } from './positive'
+import { deliverPositive } from './notify'
+import { ANNOUNCED_TTL_SECONDS, PLAN_LAPSED, announcedKey, planLapsedMessage, type PositiveEvent } from './positive'
 import { registerClientWebhooks, type RegisterResult } from './register'
-import { SlackError, postToSlack } from './slack'
+import { SlackError, postToSlack, slackConfigured } from './slack'
+import { sendWhatsApp, whatsappConfigured } from './whatsapp'
 import { PENDING_CLAIM_SECONDS, claim, confirm, exists, markAll, release, storeConfigured } from './store'
 
 /*
@@ -101,9 +103,20 @@ function sources(client: Client): { name: string; threads: Promise<PositiveThrea
 async function warnPlanLapsed(client: Client, source: string, error: string, dashboardUrl: string): Promise<void> {
   const key = `warn:plan:${client.id}:${source}`
   if (!(await claim(key, PLAN_WARNING_TTL_SECONDS).catch(() => false))) return
-  await postToSlack(planLapsedMessage(client.name, source, error, dashboardUrl)).catch(async () => {
-    await release(key).catch(() => {})
-  })
+  // Your team hears about it on every channel; client WhatsApp numbers do not.
+  const what = source === 'linkedin' ? 'LinkedIn (HeyReach)' : 'email platform'
+  const [slackOk, wa] = await Promise.all([
+    slackConfigured()
+      ? postToSlack(planLapsedMessage(client.name, source, error, dashboardUrl)).then(
+          () => true,
+          () => false,
+        )
+      : Promise.resolve(false),
+    whatsappConfigured()
+      ? sendWhatsApp(`⚠️ *${client.name} · ${what} plan is not active*\nNo positive replies, stats or webhooks work for this client until the plan is renewed.\n${dashboardUrl}`)
+      : Promise.resolve({ sent: 0, failed: [] }),
+  ])
+  if (!slackOk && wa.sent === 0) await release(key).catch(() => {})
 }
 
 async function syncClient(
@@ -167,10 +180,10 @@ async function syncSource(
     if (!(await claim(k.key, PENDING_CLAIM_SECONDS))) continue
     try {
       const ai = await summarizeForSlack(k.event)
-      await postToSlack(positiveMessage(k.event, client.name, dashboardUrl, ai))
+      await deliverPositive(k.event, client, dashboardUrl, ai, k.key)
     } catch (err) {
       await release(k.key).catch(() => {})
-      report.errors.push(`Slack: ${err instanceof Error ? err.message : 'failed'}`)
+      report.errors.push(`Alert: ${err instanceof Error ? err.message : 'failed'}`)
       // Slack down or rate-limited: stop, the next run retries. A rejected
       // message (after the plain-text fallback) only skips this lead.
       if (!(err instanceof SlackError) || err.retryable) break

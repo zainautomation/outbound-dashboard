@@ -5,11 +5,10 @@ import {
   announcedKey,
   isWebhookProvider,
   parsePositive,
-  positiveMessage,
   verifyWebhookToken,
 } from '@/lib/alerts/positive'
 import { summarizeForSlack } from '@/lib/alerts/ai-summary'
-import { postToSlack, slackConfigured } from '@/lib/alerts/slack'
+import { anyChannelConfigured, deliverPositive } from '@/lib/alerts/notify'
 import { PENDING_CLAIM_SECONDS, claim, confirm, release } from '@/lib/alerts/store'
 
 export const dynamic = 'force-dynamic'
@@ -42,9 +41,9 @@ export async function POST(req: NextRequest, { params }: { params: { provider: s
 
   const event = parsePositive(provider, body as Record<string, unknown>)
   if (!event) return NextResponse.json({ ok: true, ignored: 'not a positive reply' })
-  if (!slackConfigured()) {
-    console.error('Positive reply received but SLACK_WEBHOOK_URL is not set')
-    return NextResponse.json({ ok: true, ignored: 'slack not configured' })
+  if (!anyChannelConfigured()) {
+    console.error('Positive reply received but no alert channel (Slack / WhatsApp) is configured')
+    return NextResponse.json({ ok: true, ignored: 'no alert channel configured' })
   }
   const key = announcedKey(client.id, event)
   let fresh: boolean
@@ -64,12 +63,12 @@ export async function POST(req: NextRequest, { params }: { params: { provider: s
   try {
     // Optional AI triage line; at most a few seconds, skipped on any failure.
     const ai = await summarizeForSlack(event, 4_000)
-    await postToSlack(positiveMessage(event, client.name, `${appOrigin(req)}/#/${encodeURIComponent(client.id)}/overview`, ai))
+    await deliverPositive(event, client, `${appOrigin(req)}/#/${encodeURIComponent(client.id)}/overview`, ai, key)
   } catch (err) {
     if (stored) await release(key).catch(() => {})
-    console.error('Slack positive alert failed:', err instanceof Error ? err.message : err)
+    console.error('Positive alert delivery failed:', err instanceof Error ? err.message : err)
     // 500 lets the platform retry later.
-    return NextResponse.json({ error: 'Slack delivery failed' }, { status: 500 })
+    return NextResponse.json({ error: 'Alert delivery failed' }, { status: 500 })
   }
   if (stored) {
     await confirm(key, ANNOUNCED_TTL_SECONDS).catch(err =>

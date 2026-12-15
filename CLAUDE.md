@@ -152,6 +152,21 @@ Adding a platform: write an adapter returning `ProviderData`, register it in
   by `health.ts`; shown under the admin "Slack alerts" panel with a
   **Check now** button (POST `/api/alerts/positive-sync`).
 
+### WhatsApp alerts
+
+`src/lib/alerts/whatsapp.ts` sends every positive reply to WhatsApp next to
+Slack, through one provider chosen by env (see `.env.example`): **CallMeBot**
+(free, personal: `WHATSAPP_CALLMEBOT=number:key,…`), **Meta WhatsApp Cloud
+API** (`WHATSAPP_META_*`, approved template with one `{{1}}` variable) or
+**Twilio** (`TWILIO_*`). `WHATSAPP_TO` numbers get every client's alerts;
+`CLIENT_{ID}_WHATSAPP_TO` (or `_WHATSAPP_CALLMEBOT`) adds a client's own.
+`deliverPositive()` in `notify.ts` is the one entry point for both the
+webhook route and the safety net: Slack stays primary (its failure retries the
+lead); WhatsApp is best effort and sent once per lead (`wa:` + announcedKey),
+or primary when Slack is not configured. Plan-lapse warnings go to the team
+numbers only. Admin: **Send WhatsApp test** (`POST /api/alerts/whatsapp-test`)
+and a WhatsApp line in Alert health.
+
 ### Auth Model
 
 Two roles validated against env vars only — no database:

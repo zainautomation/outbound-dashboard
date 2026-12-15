@@ -1848,19 +1848,29 @@ function AdminOverview({ overview, onOpenClient }: { overview: OverviewData; onO
 
 /** Admin controls for Slack: send the daily summary now, and connect real-time positive-reply alerts. */
 function SlackAlertsPanel() {
-  const [busy, setBusy] = useState<'' | 'summary' | 'connect'>('')
+  const [busy, setBusy] = useState<'' | 'summary' | 'connect' | 'whatsapp'>('')
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null)
 
-  async function run(kind: 'summary' | 'connect') {
+  async function run(kind: 'summary' | 'connect' | 'whatsapp') {
     setBusy(kind)
     setResult(null)
     try {
-      const res = await fetch(kind === 'summary' ? '/api/alerts/daily' : '/api/alerts/setup', {
+      const url = { summary: '/api/alerts/daily', connect: '/api/alerts/setup', whatsapp: '/api/alerts/whatsapp-test' }[kind]
+      const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: '{}',
       })
       const j = await res.json()
+      if (kind === 'whatsapp') {
+        const failed = (j.failed ?? []) as string[]
+        if (!res.ok && !failed.length) throw new Error(j.error || 'Failed')
+        setResult({
+          ok: res.ok && failed.length === 0,
+          text: `WhatsApp test (${j.provider}): sent to ${j.sent ?? 0} of ${j.recipients ?? 0} number${j.recipients === 1 ? '' : 's'}${failed.length ? ` · failed: ${failed.join(' · ')}` : ''}.`,
+        })
+        return
+      }
       if (!res.ok) throw new Error(j.error || 'Failed')
       if (kind === 'summary') {
         setResult({ ok: true, text: `Daily summary posted to Slack for ${j.reports?.length ?? 0} clients.` })
@@ -1884,8 +1894,8 @@ function SlackAlertsPanel() {
 
   return (
     <Panel
-      title="Slack alerts"
-      subtitle="Daily summary every day at 13:00 UTC, and every positive reply the moment it happens."
+      title="Slack & WhatsApp alerts"
+      subtitle="Every positive reply the moment it happens (Slack and WhatsApp), and a daily Slack summary at 13:00 UTC."
       className="mb-5"
       right={
         <div className="flex flex-wrap gap-2">
@@ -1895,6 +1905,13 @@ function SlackAlertsPanel() {
             className="press text-[12.5px] font-medium px-3.5 py-2 rounded-full border disabled:opacity-60"
             style={{ borderColor: 'var(--line-strong)', color: 'var(--ink)' }}>
             {busy === 'connect' ? 'Connecting…' : 'Connect positive-reply alerts'}
+          </button>
+          <button
+            onClick={() => run('whatsapp')}
+            disabled={Boolean(busy)}
+            className="press text-[12.5px] font-medium px-3.5 py-2 rounded-full border disabled:opacity-60"
+            style={{ borderColor: 'var(--line-strong)', color: 'var(--ink)' }}>
+            {busy === 'whatsapp' ? 'Sending…' : 'Send WhatsApp test'}
           </button>
           <button
             onClick={() => run('summary')}
@@ -1923,7 +1940,8 @@ function SlackAlertsPanel() {
 
 interface AlertHealthData {
   configured: { slack: boolean; store: boolean; webhookSecret: boolean; cronSecret: boolean; aiSummary: boolean; aiModel: string | null }
-  clients: { id: string; name: string; provider: string; linkedin: boolean }[]
+  whatsapp?: { provider: string | null; teamRecipients: number; last: { at: string; sent: number; failed: string[] } | null }
+  clients: { id: string; name: string; provider: string; linkedin: boolean; whatsappRecipients?: number }[]
   sync: {
     at: string
     durationMs: number
@@ -1989,6 +2007,11 @@ function AlertHealth({ refreshKey }: { refreshKey: unknown }) {
     ['Webhook secret', c.webhookSecret, 'ALERTS_WEBHOOK_SECRET'],
     ['Scheduler secret', c.cronSecret, 'CRON_SECRET'],
     ['AI triage in alerts', c.aiSummary, c.aiModel ?? 'GROQ_API_KEY'],
+    [
+      data.whatsapp?.provider ? `WhatsApp (${data.whatsapp.provider}, ${data.whatsapp.teamRecipients} team)` : 'WhatsApp',
+      Boolean(data.whatsapp?.provider),
+      'WHATSAPP_CALLMEBOT, or Meta / Twilio variables',
+    ],
   ]
   const stale = data.sync ? Date.now() - Date.parse(data.sync.at) > 2 * 60 * 60_000 : true
   const byClient = new Map((data.sync?.reports ?? []).map(r => [r.client, r]))
@@ -2020,11 +2043,18 @@ function AlertHealth({ refreshKey }: { refreshKey: unknown }) {
       <div className="flex flex-wrap gap-x-4 gap-y-1.5 mb-3">
         {checks.map(([label, ok, hint]) => (
           <span key={label} className="flex items-center gap-1.5 text-[12px]" style={{ color: 'var(--ink-soft)' }} title={hint}>
-            <HealthDot tone={ok ? 'ok' : label.startsWith('AI') ? 'off' : 'bad'} />
+            <HealthDot tone={ok ? 'ok' : label.startsWith('AI') || label.startsWith('WhatsApp') ? 'off' : 'bad'} />
             {label}
           </span>
         ))}
       </div>
+
+      {data.whatsapp?.last ? (
+        <div className="mb-3 text-[12px]" style={{ color: data.whatsapp.last.failed.length ? 'var(--amber-ink)' : 'var(--ink-soft)' }}>
+          Last WhatsApp alert {timeAgo(data.whatsapp.last.at)}: sent to {data.whatsapp.last.sent}
+          {data.whatsapp.last.failed.length ? ` · failed: ${data.whatsapp.last.failed.join(' · ')}` : ''}
+        </div>
+      ) : null}
 
       <div className="grid gap-2 sm:grid-cols-2">
         {data.clients.map(cl => {
@@ -2040,6 +2070,7 @@ function AlertHealth({ refreshKey }: { refreshKey: unknown }) {
                 <span className="text-[11px] font-normal" style={{ color: 'var(--ink-muted)' }}>
                   {cl.provider}
                   {cl.linkedin ? ' + LinkedIn' : ''}
+                  {cl.whatsappRecipients ? ` · WhatsApp ${cl.whatsappRecipients}` : ''}
                 </span>
               </div>
               <div className="mt-1 text-[12px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
