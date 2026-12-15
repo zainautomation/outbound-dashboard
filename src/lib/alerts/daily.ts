@@ -42,16 +42,17 @@ export interface ClientReport {
   day?: DayTotals
   untouched?: number
   linkedin?: { connections: number; accepted: number; replies: number }
-  warnings: string[]
+  warnings: Warning[]
   error?: string
 }
 
-const domainOf = (email: string) => email.split('@')[1]?.toLowerCase() ?? ''
-
-function listed(items: string[]): string {
-  const shown = items.slice(0, LIST_LIMIT).join(', ')
-  return items.length > LIST_LIMIT ? `${shown} and ${items.length - LIST_LIMIT} more` : shown
+/** One warning sign: a short title, plus the mailboxes, domains or campaigns it concerns. */
+export interface Warning {
+  title: string
+  items: string[]
 }
+
+const domainOf = (email: string) => email.split('@')[1]?.toLowerCase() ?? ''
 
 /** Sending domains with no reply in the window. `mailboxes` are the ones that send; `replies` counts per mailbox. */
 function silentDomains(mailboxes: string[], replies: (mailbox: string) => number): string[] {
@@ -61,6 +62,15 @@ function silentDomains(mailboxes: string[], replies: (mailbox: string) => number
     if (d) byDomain.set(d, (byDomain.get(d) ?? 0) + replies(box))
   }
   return [...byDomain].filter(([, n]) => n === 0).map(([d]) => d).sort()
+}
+
+const count = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`
+
+function silentWarning(domains: string[]): Warning {
+  return {
+    title: `No reply or out-of-office in ${THRESHOLDS.silentDays} days on ${count(domains.length, 'sending domain')}`,
+    items: domains,
+  }
 }
 
 async function buildClientReport(client: Client, day: string, sinceIso: string): Promise<ClientReport> {
@@ -92,7 +102,7 @@ async function buildClientReport(client: Client, day: string, sinceIso: string):
           boxes.map(b => b.email),
           box => scan.byAccountId.get(byEmail.get(box) ?? -1) ?? 0,
         )
-        if (quiet.length) report.warnings.push(`No reply or out-of-office in ${THRESHOLDS.silentDays} days on: ${listed(quiet)}`)
+        if (quiet.length) report.warnings.push(silentWarning(quiet))
       }
     } else {
       const [totals, replies, boxes] = await Promise.all([
@@ -106,7 +116,7 @@ async function buildClientReport(client: Client, day: string, sinceIso: string):
           boxes.filter(b => b.active).map(b => b.email),
           box => replies.get(box) ?? 0,
         )
-        if (quiet.length) report.warnings.push(`No reply or out-of-office in ${THRESHOLDS.silentDays} days on: ${listed(quiet)}`)
+        if (quiet.length) report.warnings.push(silentWarning(quiet))
       }
     }
 
@@ -114,23 +124,28 @@ async function buildClientReport(client: Client, day: string, sinceIso: string):
       .filter(a => a.warmupScore !== undefined && a.warmupScore < THRESHOLDS.mailboxMinScore)
       .sort((a, b) => (a.warmupScore ?? 0) - (b.warmupScore ?? 0))
     if (weak.length) {
-      report.warnings.push(
-        `${weak.length} mailbox${weak.length === 1 ? '' : 'es'} below ${THRESHOLDS.mailboxMinScore}%: ${listed(weak.map(a => `${a.email} (${a.warmupScore}%)`))}`,
-      )
+      report.warnings.push({
+        title: `${count(weak.length, 'mailbox', 'mailboxes')} below ${THRESHOLDS.mailboxMinScore}% health`,
+        items: weak.map(a => `${a.email} · ${a.warmupScore}%`),
+      })
     }
 
     const bouncing = active.filter(
       a => a.sent >= THRESHOLDS.bounceMinSent && bounceRate(a.sent, a.bounces) >= THRESHOLDS.bounceRatePct,
     )
     if (bouncing.length) {
-      report.warnings.push(
-        `High bounce rate: ${listed(bouncing.map(a => `${a.campaignName} (${bounceRate(a.sent, a.bounces).toFixed(1)}%)`))}`,
-      )
+      report.warnings.push({
+        title: `High bounce rate in ${count(bouncing.length, 'campaign')}`,
+        items: bouncing.map(a => `${a.campaignName} · ${bounceRate(a.sent, a.bounces).toFixed(1)}% bounced`),
+      })
     }
 
     const low = active.filter(a => a.leads - a.contacted < THRESHOLDS.lowLeads)
     if (low.length) {
-      report.warnings.push(`Low leads: ${listed(low.map(a => `${a.campaignName} (${Math.max(a.leads - a.contacted, 0)} left)`))}`)
+      report.warnings.push({
+        title: `Running low on leads in ${count(low.length, 'campaign')}`,
+        items: low.map(a => `${a.campaignName} · ${fmt(Math.max(a.leads - a.contacted, 0))} left`),
+      })
     }
 
     if (client.linkedinMcpUrl) {
@@ -145,6 +160,39 @@ async function buildClientReport(client: Client, day: string, sinceIso: string):
 }
 
 const fmt = (n: number | undefined) => (n ?? 0).toLocaleString('en-US')
+
+/* ── Slack layout ──────────────────────────────────────────────────────────
+ * Numbers go in a section's two-column `fields` grid, one label and value per
+ * cell, so they line up instead of wrapping as one long line. Each warning is
+ * a bold title with its mailboxes, domains or campaigns listed one per line.
+ */
+
+type Field = { type: 'mrkdwn'; text: string }
+
+const field = (label: string, value: string): Field => ({ type: 'mrkdwn', text: `*${label}*\n${value}` })
+
+function metricFields(d: DayTotals | undefined, untouched: number | undefined): Field[] {
+  return [
+    field('Emails sent', fmt(d?.sent)),
+    field('Positive replies', fmt(d?.positive)),
+    field('Out of office', fmt(d?.outOfOffice)),
+    field('Bounces', fmt(d?.bounces)),
+    field('Untouched leads', fmt(untouched)),
+  ]
+}
+
+/** A section with a title line and up to 10 fields (Slack's limit). */
+const fieldsSection = (text: string, fields: Field[]) => ({
+  type: 'section',
+  text: { type: 'mrkdwn', text: text.slice(0, 2900) },
+  fields: fields.slice(0, 10),
+})
+
+function warningText(w: Warning): string {
+  const lines = [`:warning: *${esc(w.title, 200)}*`, ...w.items.slice(0, LIST_LIMIT).map(i => `      •  ${esc(i, 150)}`)]
+  if (w.items.length > LIST_LIMIT) lines.push(`      _…and ${w.items.length - LIST_LIMIT} more_`)
+  return lines.join('\n')
+}
 
 const CLIENT_DEADLINE_MS = 240_000
 
@@ -185,37 +233,57 @@ export async function buildDailySummary(now = new Date()): Promise<{ message: Sl
   const untouched = reports.reduce((s, r) => s + (r.untouched ?? 0), 0)
   const warningCount = reports.reduce((s, r) => s + r.warnings.length + (r.error ? 1 : 0), 0)
 
-  const metricsLine = (d: DayTotals | undefined, left: number | undefined) =>
-    `Sent *${fmt(d?.sent)}*  ·  Untouched leads *${fmt(left)}*  ·  Positive *${fmt(d?.positive)}*  ·  Out of office *${fmt(d?.outOfOffice)}*  ·  Bounces *${fmt(d?.bounces)}*`
+  const attention = reports.filter(r => r.error || r.warnings.length).length
 
   const blocks: unknown[] = [
-    header(`Daily outbound summary · ${label}`),
-    section(`*All clients*\n${metricsLine({ sent: total('sent'), replies: total('replies'), positive: total('positive'), outOfOffice: total('outOfOffice'), bounces: total('bounces') }, untouched)}`),
-    context(warningCount ? `:warning: ${warningCount} warning sign${warningCount === 1 ? '' : 's'} below` : ':white_check_mark: No warning signs'),
+    header(`:bar_chart: Daily outbound summary · ${label}`),
+    fieldsSection(
+      `*All clients* · ${count(reports.length, 'client')}`,
+      [
+        ...metricFields({ sent: total('sent'), replies: total('replies'), positive: total('positive'), outOfOffice: total('outOfOffice'), bounces: total('bounces') }, untouched),
+        field('Needs attention', attention ? `:warning: ${attention} of ${reports.length} clients` : ':white_check_mark: None'),
+      ],
+    ),
     divider,
   ]
 
+  /** Each client's first block, to count how many fit when the message is cut short. */
+  const clientBlocks: unknown[] = []
   for (const r of reports) {
-    const lines = [`*${esc(r.name)}*  _${r.platform}_`]
+    const status = r.error
+      ? ':x: Could not load'
+      : r.warnings.length
+        ? `:warning: ${count(r.warnings.length, 'warning')}`
+        : ':white_check_mark: All good'
+    const title = `*${esc(r.name, 150)}*  ·  _${r.platform}_  ·  ${status}`
     if (r.error) {
-      lines.push(`:x: Could not load data: ${esc(r.error).slice(0, 200)}`)
+      blocks.push(section(`${title}\n${esc(r.error, 200)}`))
+      clientBlocks.push(blocks[blocks.length - 1])
     } else {
-      lines.push(metricsLine(r.day, r.untouched))
-      if (r.linkedin) lines.push(`LinkedIn: connections *${fmt(r.linkedin.connections)}*  ·  accepted *${fmt(r.linkedin.accepted)}*  ·  replies *${fmt(r.linkedin.replies)}*`)
-      for (const w of r.warnings) lines.push(`:warning: ${esc(w)}`)
+      const fields = metricFields(r.day, r.untouched)
+      if (r.linkedin) {
+        fields.push(
+          field('LinkedIn', `${fmt(r.linkedin.connections)} invites · ${fmt(r.linkedin.accepted)} accepted · ${fmt(r.linkedin.replies)} replies`),
+        )
+      }
+      blocks.push(fieldsSection(title, fields))
+      clientBlocks.push(blocks[blocks.length - 1])
+      if (r.warnings.length) blocks.push(section(r.warnings.map(warningText).join('\n\n').slice(0, 2900)))
     }
-    blocks.push(section(lines.join('\n').slice(0, 2900)))
+    blocks.push(divider)
   }
+  if (blocks[blocks.length - 1] === divider) blocks.pop()
 
   // Slack allows 50 blocks per message: keep the closing note and fold the overflow.
   if (blocks.length > 48) {
-    const extra = blocks.length - 47
-    blocks.splice(47, extra, context(`…and ${extra} more client${extra === 1 ? '' : 's'}; see the Control Panel.`))
+    const shown = new Set(blocks.slice(0, 47))
+    const hidden = reports.length - reports.filter((_, i) => shown.has(clientBlocks[i])).length
+    blocks.splice(47, blocks.length - 47, context(`…and ${count(hidden, 'more client')}; see the Control Panel.`))
   }
 
   blocks.push(
     context(
-      `Warnings: mailboxes under ${THRESHOLDS.mailboxMinScore}% · bounce ≥ ${THRESHOLDS.bounceRatePct}% (after ${THRESHOLDS.bounceMinSent} sends) · under ${THRESHOLDS.lowLeads} untouched leads in an active campaign · no reply on a sending domain for ${THRESHOLDS.silentDays} days. Untouched leads count active campaigns only.`,
+      `Warning signs: mailboxes under ${THRESHOLDS.mailboxMinScore}% · bounce ≥ ${THRESHOLDS.bounceRatePct}% (after ${THRESHOLDS.bounceMinSent} sends) · under ${THRESHOLDS.lowLeads} untouched leads in an active campaign · no reply on a sending domain for ${THRESHOLDS.silentDays} days. Untouched leads count active campaigns only.`,
     ),
   )
 
