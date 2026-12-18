@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { safeEqual } from '@/lib/clients'
 import { redact } from '@/lib/authorize'
 import { anyChannelConfigured } from '@/lib/alerts/notify'
+import { publicOrigin } from '@/lib/alerts/positive'
 import { storeConfigured } from '@/lib/alerts/store'
 import { syncPositiveReplies } from '@/lib/alerts/sync'
 import { readSession } from '@/lib/session'
@@ -10,9 +11,9 @@ export const dynamic = 'force-dynamic'
 /** Reads every client's positive conversations, one client at a time. */
 export const maxDuration = 300
 
-/** APP_URL pins the public origin when the cron reaches the app on another host. */
+/** One public origin for every caller (see publicOrigin). */
 function origin(req: NextRequest): string {
-  return process.env.APP_URL?.trim().replace(/\/$/, '') || req.nextUrl.origin
+  return publicOrigin(req.nextUrl.origin)
 }
 
 async function run(req: NextRequest) {

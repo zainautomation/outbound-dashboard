@@ -33,6 +33,19 @@ export function verifyWebhookToken(provider: WebhookProvider, clientId: string, 
   return expected.length === given.length && timingSafeEqual(expected, given)
 }
 
+/**
+ * The address platforms and Slack should use for this app. APP_URL pins it;
+ * otherwise production uses Vercel's production domain, so the setup button,
+ * the daily cron and the 30-minute sync all register the same URL instead of
+ * whichever host each request arrived on (which rewrote the webhooks each run).
+ */
+export function publicOrigin(requestOrigin: string): string {
+  const pinned = process.env.APP_URL?.trim().replace(/\/$/, '')
+  if (pinned) return pinned
+  const production = process.env.VERCEL_ENV === 'production' ? process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim() : undefined
+  return production ? `https://${production.replace(/^https?:\/\//, '').replace(/\/$/, '')}` : requestOrigin
+}
+
 export function webhookUrl(origin: string, provider: WebhookProvider, clientId: string): string {
   return `${origin}/api/webhooks/${provider}?client=${encodeURIComponent(clientId)}&token=${webhookToken(provider, clientId)}`
 }

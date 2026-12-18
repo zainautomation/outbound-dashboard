@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { redact } from '@/lib/authorize'
 import { getClients } from '@/lib/clients'
 import { recordRegister } from '@/lib/alerts/health'
+import { publicOrigin } from '@/lib/alerts/positive'
 import { registerClientWebhooks } from '@/lib/alerts/register'
 import { postToSlack, section, slackConfigured } from '@/lib/alerts/slack'
 import { readSession } from '@/lib/session'
@@ -19,7 +20,7 @@ export async function POST(req: NextRequest) {
   if (!process.env.ALERTS_WEBHOOK_SECRET?.trim()) {
     return NextResponse.json({ error: 'ALERTS_WEBHOOK_SECRET is not set' }, { status: 503 })
   }
-  const origin = req.nextUrl.origin
+  const origin = publicOrigin(req.nextUrl.origin)
   if (/localhost|127\.0\.0\.1/.test(origin)) {
     return NextResponse.json({ error: 'Run this from the live site: platforms cannot reach localhost.' }, { status: 400 })
   }
