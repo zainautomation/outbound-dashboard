@@ -1,3 +1,4 @@
+import { redact } from '../authorize'
 import type { Client } from '../clients'
 import { openMcpSession, parseToolJson } from '../providers/mcp'
 import { extractApiKey } from '../providers/smartlead'
@@ -25,6 +26,8 @@ export interface RegisterResult {
   platform: string
   created: string[]
   existing: string[]
+  /** Events the platform refused, while the others were set up (e.g. a plan without custom labels). */
+  skipped?: string[]
   error?: string
 }
 
@@ -79,8 +82,17 @@ async function registerInstantly(client: Client, origin: string): Promise<Regist
         }
         continue
       }
-      await session.call('webhooks_create', { target_hook_url: url, event_type: event, name: `${WEBHOOK_NAME} ${event}` })
-      result.created.push(event)
+      // One event the workspace refuses (custom labels need a plan that has them)
+      // must not stop the others: each is created on its own.
+      try {
+        await session.call('webhooks_create', { target_hook_url: url, event_type: event, name: `${WEBHOOK_NAME} ${event}` })
+        result.created.push(event)
+      } catch (err) {
+        ;(result.skipped ??= []).push(`${event}: ${redact(err instanceof Error ? err.message : 'refused').slice(0, 120)}`)
+      }
+    }
+    if (!result.created.length && !result.existing.length && result.skipped?.length) {
+      result.error = `No webhook could be created (${result.skipped[0]})`
     }
   } finally {
     session.close()
@@ -132,22 +144,56 @@ async function registerSmartlead(client: Client, origin: string): Promise<Regist
   return result
 }
 
+/** HeyReach webhooks must name their campaigns; finished ones never send again. */
+const HEYREACH_SKIP_STATUS = /^(FINISHED|CANCELED|CANCELLED|DELETED)$/i
+
 async function registerHeyReach(client: Client, origin: string): Promise<RegisterResult> {
   const result: RegisterResult = { client: client.name, platform: 'HeyReach', created: [], existing: [] }
   if (!client.linkedinMcpUrl) return result
   const session = await openMcpSession(client.linkedinMcpUrl, 'http')
   try {
-    const existing = items(parseToolJson(await session.call('get_all_webhooks', { offset: 0, limit: 100 }), 'get_all_webhooks'))
-    if (existing.some(w => str(w.webhookName) === WEBHOOK_NAME || str(w.name) === WEBHOOK_NAME)) {
-      result.existing.push('LEAD_AUTO_TAGGED_INTERESTED')
+    const campaigns: Record<string, unknown>[] = []
+    for (let page = 0; page < 20; page++) {
+      const batch = items(parseToolJson(await session.call('get_all_campaigns', { offset: page * 100, limit: 100 }), 'get_all_campaigns'))
+      campaigns.push(...batch)
+      if (batch.length < 100) break
+    }
+    const wanted = campaigns
+      .filter(c => !HEYREACH_SKIP_STATUS.test(str(c.status)))
+      .map(c => Number(c.id))
+      .filter(Number.isFinite)
+    if (!wanted.length) {
+      result.skipped = ['no running or paused campaigns to watch yet']
       return result
     }
+
+    // Ours are named "Zutomate positive" (older) or "Zutomate positive · <ids>".
+    const ours = items(parseToolJson(await session.call('get_all_webhooks', { offset: 0, limit: 100 }), 'get_all_webhooks')).filter(w =>
+      (str(w.webhookName) || str(w.name)).startsWith(WEBHOOK_NAME),
+    )
+    const covered = new Set<number>()
+    for (const w of ours) {
+      const ids = w.campaignIds ?? w.campaign_ids ?? w.campaigns
+      if (Array.isArray(ids)) {
+        for (const id of ids) covered.add(Number(id && typeof id === 'object' ? (id as Record<string, unknown>).id : id))
+      } else {
+        // The listing does not show campaigns: fall back to the ids in our name.
+        const named = (str(w.webhookName) || str(w.name)).match(/\d+/g)
+        named?.forEach(id => covered.add(Number(id)))
+      }
+    }
+    const missing = wanted.filter(id => !covered.has(id))
+    if (ours.length) result.existing.push(`LEAD_AUTO_TAGGED_INTERESTED (${ours.length} webhook${ours.length === 1 ? '' : 's'})`)
+    if (!missing.length) return result
+
+    // A new webhook for the campaigns not yet covered; a lead seen twice still alerts once.
     await session.call('create_webhook', {
-      webhookName: WEBHOOK_NAME,
+      webhookName: `${WEBHOOK_NAME} · ${missing.join(',')}`.slice(0, 200),
       webhookUrl: webhookUrl(origin, 'heyreach', client.id),
       eventType: 'LEAD_AUTO_TAGGED_INTERESTED',
+      campaignIds: missing,
     })
-    result.created.push('LEAD_AUTO_TAGGED_INTERESTED')
+    result.created.push(`LEAD_AUTO_TAGGED_INTERESTED for ${missing.length} campaign${missing.length === 1 ? '' : 's'}`)
   } finally {
     session.close()
   }

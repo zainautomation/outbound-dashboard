@@ -11,6 +11,8 @@ import {
   smartleadDay,
   smartleadMailboxes,
   smartleadReplyScan,
+  smartleadCampaignDays,
+  type CampaignDays,
   type DayTotals,
 } from './platform'
 import { context, divider, esc, header, section, type SlackMessage } from './slack'
@@ -47,9 +49,18 @@ export interface ClientReport {
   /** Active campaigns and connected mailboxes. */
   campaigns?: number
   mailboxes?: number
+  /** Each active campaign's numbers for the day, busiest first. */
+  campaignRows?: CampaignRow[]
   linkedin?: { connections: number; accepted: number; replies: number }
   warnings: Warning[]
   error?: string
+}
+
+export interface CampaignRow {
+  name: string
+  day: DayTotals
+  /** Untouched leads left in the campaign. */
+  left: number
 }
 
 /** One warning sign: a short title, plus the mailboxes, domains or campaigns it concerns. */
@@ -68,6 +79,23 @@ function silentDomains(mailboxes: string[], replies: (mailbox: string) => number
     if (d) byDomain.set(d, (byDomain.get(d) ?? 0) + replies(box))
   }
   return [...byDomain].filter(([, n]) => n === 0).map(([d]) => d).sort()
+}
+
+const ZERO_DAY: DayTotals = { sent: 0, replies: 0, outOfOffice: 0, bounces: 0, positive: 0 }
+
+/**
+ * Every active campaign with its numbers for the day (zeros when it sent
+ * nothing), busiest first. Undefined when the per-campaign call failed, so a
+ * failure never shows up as a row of made-up zeros.
+ */
+function campaignRows(
+  active: { campaignId: string; campaignName: string; leads: number; contacted: number }[],
+  byCampaign: CampaignDays | undefined,
+): CampaignRow[] | undefined {
+  if (!byCampaign) return undefined
+  return active
+    .map(a => ({ name: a.campaignName, day: byCampaign.get(a.campaignId) ?? ZERO_DAY, left: Math.max(a.leads - a.contacted, 0) }))
+    .sort((x, y) => y.day.sent - x.day.sent || y.day.positive - x.day.positive || x.name.localeCompare(y.name))
 }
 
 const count = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`
@@ -98,12 +126,14 @@ async function buildClientReport(client: Client, day: string, sinceIso: string):
     const sentInWindow = window.reduce((s, d) => s + d.sent, 0)
 
     if (client.provider === 'smartlead') {
-      const [totals, scan, boxes] = await Promise.all([
+      const [totals, scan, boxes, byCampaign] = await Promise.all([
         smartleadDay(client.mcpUrl, day),
         smartleadReplyScan(client.mcpUrl, day, sinceIso),
         sentInWindow > 0 ? smartleadMailboxes(client.mcpUrl, active.map(a => a.campaignId)) : Promise.resolve([]),
+        smartleadCampaignDays(client.mcpUrl, active.map(a => a.campaignId), day).catch(() => undefined),
       ])
       report.day = { ...totals, outOfOffice: scan.outOfOfficeOnDay }
+      report.campaignRows = campaignRows(active, byCampaign)
       if (sentInWindow > 0) {
         const byEmail = new Map(boxes.map(b => [b.email, b.id]))
         const quiet = silentDomains(
@@ -113,12 +143,13 @@ async function buildClientReport(client: Client, day: string, sinceIso: string):
         if (quiet.length) report.warnings.push(silentWarning(quiet))
       }
     } else {
-      const [totals, replies, boxes] = await Promise.all([
+      const [{ byCampaign, ...totals }, replies, boxes] = await Promise.all([
         instantlyDay(client.mcpUrl, day),
         sentInWindow > 0 ? instantlyRepliesByMailbox(client.mcpUrl, sinceIso) : Promise.resolve(new Map<string, number>()),
         sentInWindow > 0 ? instantlyMailboxes(client.mcpUrl) : Promise.resolve([]),
       ])
       report.day = totals
+      report.campaignRows = campaignRows(active, byCampaign)
       if (sentInWindow > 0) {
         const quiet = silentDomains(
           boxes.filter(b => b.active).map(b => b.email),
@@ -245,6 +276,27 @@ function clientTable(reports: ClientReport[]): unknown[] {
   )
 }
 
+const CAMPAIGN_WIDTH = 26
+const CAMPAIGN_ROWS = 12
+
+function campaignTable(r: ClientReport): unknown[] {
+  const rows = r.campaignRows ?? []
+  const head = [cell('Campaign', CAMPAIGN_WIDTH, false), cell('Sent', 7), cell('Rep', 5), cell('Pos', 5), cell('OOO', 5), cell('Bnc', 5), cell('Left', 8)].join('')
+  const lines = rows.slice(0, CAMPAIGN_ROWS).map(c =>
+    [
+      cell(plainName(c.name), CAMPAIGN_WIDTH, false),
+      cell(fmt(c.day.sent), 7),
+      cell(fmt(c.day.replies), 5),
+      cell(fmt(c.day.positive), 5),
+      cell(fmt(c.day.outOfOffice), 5),
+      cell(fmt(c.day.bounces), 5),
+      cell(fmt(c.left), 8),
+    ].join(''),
+  )
+  if (rows.length > CAMPAIGN_ROWS) lines.push(`…and ${rows.length - CAMPAIGN_ROWS} more active campaigns`)
+  return [section(`*${esc(r.name, 150)}*  ·  _${r.platform}_\n\`\`\`${esc([head, ...lines].join('\n'), 2700)}\`\`\``)]
+}
+
 function linkedinTable(reports: ClientReport[]): unknown[] {
   const head = [cell('Client', NAME_WIDTH, false), cell('Invites', 9), cell('Accepted', 10), cell('Replies', 9)].join('')
   const rows = reports.map(r =>
@@ -277,6 +329,7 @@ export interface DailySnapshot {
     campaigns?: number
     mailboxes?: number
     linkedin?: ClientReport['linkedin']
+    campaignRows?: CampaignRow[]
     warnings: string[]
     failed: boolean
   }[]
@@ -357,6 +410,12 @@ export async function buildDailySummary(
   const withLinkedIn = reports.filter(r => r.linkedin && !r.error)
   if (withLinkedIn.length) blocks.push(...linkedinTable(withLinkedIn))
 
+  const withCampaigns = reports.filter(r => !r.error && r.campaignRows?.length)
+  if (withCampaigns.length) {
+    blocks.push(divider, section('*By campaign* · yesterday, active campaigns only'))
+    for (const r of withCampaigns) blocks.push(...campaignTable(r))
+  }
+
   blocks.push(divider)
   if (needsAttention.length) {
     blocks.push(section(':rotating_light: *Needs attention*'))
@@ -372,7 +431,7 @@ export async function buildDailySummary(
 
   // Slack allows 50 blocks per message: keep the closing note and fold the overflow.
   if (blocks.length > 48) {
-    blocks.splice(47, blocks.length - 47, context('…more clients need attention; see the Control Panel.'))
+    blocks.splice(47, blocks.length - 47, context('…more in the Control Panel: Slack shows up to 50 blocks per message.'))
   }
 
   blocks.push(
@@ -394,6 +453,7 @@ export async function buildDailySummary(
         campaigns: r.campaigns,
         mailboxes: r.mailboxes,
         linkedin: r.linkedin,
+        campaignRows: r.campaignRows?.slice(0, 5),
         warnings: r.warnings.map(w => w.title),
         failed: Boolean(r.error),
       })),
