@@ -14,6 +14,9 @@ import {
   type DayTotals,
 } from './platform'
 import { context, divider, esc, header, section, type SlackMessage } from './slack'
+import { setJson, storeConfigured } from './store'
+import { signValue } from '../session'
+import { randomBytes } from 'crypto'
 
 /*
  * The daily Slack summary: yesterday's numbers for every client, plus
@@ -41,6 +44,9 @@ export interface ClientReport {
   platform: string
   day?: DayTotals
   untouched?: number
+  /** Active campaigns and connected mailboxes. */
+  campaigns?: number
+  mailboxes?: number
   linkedin?: { connections: number; accepted: number; replies: number }
   warnings: Warning[]
   error?: string
@@ -84,6 +90,8 @@ async function buildClientReport(client: Client, day: string, sinceIso: string):
     const status = new Map(data.campaigns.map(c => [c.id, c.status]))
     const active = data.analytics.filter(a => status.get(a.campaignId) === 'active')
     report.untouched = active.reduce((s, a) => s + Math.max(a.leads - a.contacted, 0), 0)
+    report.campaigns = active.length
+    report.mailboxes = data.accounts.length
 
     // Did this workspace send at all in the silence window? If not, quiet domains are expected.
     const window = lastDays(data.daily, THRESHOLDS.silentDays, date => ({ date, sent: 0, replies: 0, positive: 0 }))
@@ -174,6 +182,7 @@ const field = (label: string, value: string): Field => ({ type: 'mrkdwn', text: 
 function metricFields(d: DayTotals | undefined, untouched: number | undefined): Field[] {
   return [
     field('Emails sent', fmt(d?.sent)),
+    field('Replies', fmt(d?.replies)),
     field('Positive replies', fmt(d?.positive)),
     field('Out of office', fmt(d?.outOfOffice)),
     field('Bounces', fmt(d?.bounces)),
@@ -220,19 +229,19 @@ function tableBlocks(title: string, head: string, rows: string[], legend: string
 }
 
 function clientTable(reports: ClientReport[]): unknown[] {
-  const head = [cell('Client', NAME_WIDTH, false), cell('Sent', 7), cell('Pos', 5), cell('OOO', 5), cell('Bnc', 5), cell('Left', 8), '  Status'].join('')
+  const head = [cell('Client', NAME_WIDTH, false), cell('Sent', 7), cell('Rep', 5), cell('Pos', 5), cell('OOO', 5), cell('Bnc', 5), cell('Left', 8), '  Status'].join('')
   const rows = reports.map(r => {
     const status = r.error ? 'NOT LOADED' : r.warnings.length ? `${r.warnings.length} warning${r.warnings.length === 1 ? '' : 's'}` : 'OK'
     const nums = r.error
-      ? [cell('–', 7), cell('–', 5), cell('–', 5), cell('–', 5), cell('–', 8)]
-      : [cell(fmt(r.day?.sent), 7), cell(fmt(r.day?.positive), 5), cell(fmt(r.day?.outOfOffice), 5), cell(fmt(r.day?.bounces), 5), cell(fmt(r.untouched), 8)]
+      ? [cell('–', 7), cell('–', 5), cell('–', 5), cell('–', 5), cell('–', 5), cell('–', 8)]
+      : [cell(fmt(r.day?.sent), 7), cell(fmt(r.day?.replies), 5), cell(fmt(r.day?.positive), 5), cell(fmt(r.day?.outOfOffice), 5), cell(fmt(r.day?.bounces), 5), cell(fmt(r.untouched), 8)]
     return [cell(plainName(r.name), NAME_WIDTH, false), ...nums, `  ${status}`].join('')
   })
   return tableBlocks(
     '*By client*',
     head,
     rows,
-    'Sent = emails sent · Pos = positive replies · OOO = out of office · Bnc = bounces · Left = untouched leads in active campaigns',
+    'Sent = emails sent · Rep = all replies · Pos = positive replies · OOO = out of office · Bnc = bounces · Left = untouched leads in active campaigns',
   )
 }
 
@@ -256,7 +265,54 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   ]).finally(() => clearTimeout(timer))
 }
 
-export async function buildDailySummary(now = new Date()): Promise<{ message: SlackMessage; reports: ClientReport[] }> {
+/** What the summary image is drawn from: numbers and warning titles only, no addresses. */
+export interface DailySnapshot {
+  label: string
+  totals: DayTotals & { untouched: number }
+  clients: {
+    name: string
+    platform: string
+    day?: DayTotals
+    untouched?: number
+    campaigns?: number
+    mailboxes?: number
+    linkedin?: ClientReport['linkedin']
+    warnings: string[]
+    failed: boolean
+  }[]
+}
+
+export const SNAPSHOT_TTL_SECONDS = 30 * 24 * 60 * 60
+export const snapshotKey = (id: string) => `daily:snapshot:${id}`
+export const snapshotSignature = (id: string) => signValue('daily-image', id)
+
+/**
+ * Saves the snapshot and returns a second Slack message showing it as an
+ * image. Sent separately, so an image Slack cannot load never costs the text
+ * summary. Undefined when there is no store or no public origin.
+ */
+async function chartMessage(snapshot: DailySnapshot, origin: string | undefined): Promise<SlackMessage | undefined> {
+  if (!origin || !storeConfigured()) return undefined
+  const id = randomBytes(12).toString('base64url')
+  await setJson(snapshotKey(id), snapshot, SNAPSHOT_TTL_SECONDS)
+  const url = `${origin}/api/alerts/daily/image?id=${id}&sig=${snapshotSignature(id)}`
+  return {
+    text: `Daily summary card for ${snapshot.label}`,
+    blocks: [
+      {
+        type: 'image',
+        image_url: url,
+        alt_text: `Daily outbound summary for ${snapshot.label}: every client's numbers`,
+        title: { type: 'plain_text', text: `Summary card · ${snapshot.label}`, emoji: true },
+      },
+    ],
+  }
+}
+
+export async function buildDailySummary(
+  now = new Date(),
+  origin?: string,
+): Promise<{ message: SlackMessage; chart?: SlackMessage; reports: ClientReport[] }> {
   const yesterday = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1))
   const day = yesterday.toISOString().slice(0, 10)
   const since = new Date(now.getTime() - THRESHOLDS.silentDays * 86_400_000).toISOString()
@@ -325,7 +381,31 @@ export async function buildDailySummary(now = new Date()): Promise<{ message: Sl
     ),
   )
 
+  const totals = { sent: total('sent'), replies: total('replies'), positive: total('positive'), outOfOffice: total('outOfOffice'), bounces: total('bounces'), untouched }
+  const chart = await chartMessage(
+    {
+      label,
+      totals,
+      clients: reports.map(r => ({
+        name: r.name,
+        platform: r.platform,
+        day: r.day,
+        untouched: r.untouched,
+        campaigns: r.campaigns,
+        mailboxes: r.mailboxes,
+        linkedin: r.linkedin,
+        warnings: r.warnings.map(w => w.title),
+        failed: Boolean(r.error),
+      })),
+    },
+    origin,
+  ).catch(err => {
+    console.error('Daily summary image skipped:', err instanceof Error ? err.message : err)
+    return undefined
+  })
+
   return {
+    chart,
     message: { text: `Daily outbound summary for ${label}: ${fmt(total('sent'))} sent, ${fmt(total('positive'))} positive, ${warningCount} warnings`, blocks },
     reports,
   }
