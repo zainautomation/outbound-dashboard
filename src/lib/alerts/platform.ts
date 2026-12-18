@@ -16,11 +16,15 @@ export interface DayTotals {
 }
 
 /** Mailbox address → how many replies it received in the window. */
+/** One campaign's numbers for the day, keyed by campaign id. */
+export type CampaignDays = Map<string, DayTotals>
+
 export type RepliesByMailbox = Map<string, number>
 
 /* ── Instantly ───────────────────────────────────────────────────────────── */
 
 interface InstantlyRangeAnalytics {
+  campaign_id?: string
   emails_sent_count?: number
   reply_count?: number
   reply_count_automatic?: number
@@ -33,7 +37,7 @@ interface InstantlyEmail {
   timestamp_email?: string
 }
 
-export async function instantlyDay(mcpUrl: string, day: string): Promise<DayTotals> {
+export async function instantlyDay(mcpUrl: string, day: string): Promise<DayTotals & { byCampaign: CampaignDays }> {
   const session = await openMcpSession(mcpUrl, 'http')
   try {
     const rows = parseToolJson<InstantlyRangeAnalytics[]>(
@@ -42,7 +46,20 @@ export async function instantlyDay(mcpUrl: string, day: string): Promise<DayTota
     )
     const list = Array.isArray(rows) ? rows : []
     const sum = (k: keyof InstantlyRangeAnalytics) => list.reduce((s, r) => s + num(r[k]), 0)
+    // The range call returns one row per campaign that had activity that day.
+    const byCampaign: CampaignDays = new Map()
+    for (const r of list) {
+      if (!r.campaign_id) continue
+      byCampaign.set(String(r.campaign_id), {
+        sent: num(r.emails_sent_count),
+        replies: num(r.reply_count),
+        outOfOffice: num(r.reply_count_automatic),
+        bounces: num(r.bounced_count),
+        positive: num(r.total_opportunities),
+      })
+    }
     return {
+      byCampaign,
       sent: sum('emails_sent_count'),
       replies: sum('reply_count'),
       // Instantly counts automatic replies (out-of-office and similar) separately.
@@ -160,6 +177,55 @@ export async function smartleadDay(mcpUrl: string, day: string): Promise<Omit<Da
   } finally {
     session.close()
   }
+}
+
+interface SmartleadCampaignDay {
+  sent_count?: string | number
+  reply_count?: string | number
+  bounce_count?: string | number
+  positive_reply_count?: string | number
+  total_reply_count?: string | number
+  non_ooo_reply_count?: string | number
+}
+
+/**
+ * One day's numbers for each listed campaign. Smartlead has no per-campaign
+ * out-of-office count, so it is all replies minus the non-OOO ones. A campaign
+ * whose call fails is left out rather than shown as zeros.
+ */
+export async function smartleadCampaignDays(mcpUrl: string, campaignIds: string[], day: string): Promise<CampaignDays> {
+  const out: CampaignDays = new Map()
+  if (!campaignIds.length) return out
+  const apiKey = extractApiKey(mcpUrl)
+  if (!apiKey) throw new Error('Smartlead MCP URL is missing an API key')
+  const session = await openMcpSession(mcpUrl, 'sse')
+  try {
+    const call = async (tool: string, id: string) =>
+      parseToolJson<SmartleadCampaignDay>(
+        await session.call(tool, { campaign_id: Number(id), start_date: day, end_date: day, smartlead_user_api_key: apiKey }),
+        tool,
+      )
+    for (let i = 0; i < campaignIds.length; i += 4) {
+      await Promise.all(
+        campaignIds.slice(i, i + 4).map(async id => {
+          const [top, detail] = await Promise.all([
+            call('get_campaign_top_level_analytics_by_date', id),
+            call('get_campaign_analytics_by_date', id).catch(() => ({}) as SmartleadCampaignDay),
+          ])
+          out.set(id, {
+            sent: num(top.sent_count),
+            replies: num(top.reply_count),
+            bounces: num(top.bounce_count),
+            positive: num(top.positive_reply_count),
+            outOfOffice: Math.max(num(detail.total_reply_count) - num(detail.non_ooo_reply_count), 0),
+          })
+        }).map(p => p.catch(() => undefined)),
+      )
+    }
+  } finally {
+    session.close()
+  }
+  return out
 }
 
 /**
