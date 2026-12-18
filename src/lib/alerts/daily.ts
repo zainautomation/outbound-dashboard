@@ -132,7 +132,8 @@ async function buildClientReport(client: Client, day: string, sinceIso: string):
         sentInWindow > 0 ? smartleadMailboxes(client.mcpUrl, active.map(a => a.campaignId)) : Promise.resolve([]),
         smartleadCampaignDays(client.mcpUrl, active.map(a => a.campaignId), day).catch(() => undefined),
       ])
-      report.day = { ...totals, outOfOffice: scan.outOfOfficeOnDay }
+      // Smartlead's day total counts out-of-office as replies; Instantly's does not.
+      report.day = { ...totals, replies: Math.max(totals.replies - scan.outOfOfficeOnDay, 0), outOfOffice: scan.outOfOfficeOnDay }
       report.campaignRows = campaignRows(active, byCampaign)
       if (sentInWindow > 0) {
         const byEmail = new Map(boxes.map(b => [b.email, b.id]))

@@ -214,7 +214,8 @@ export async function smartleadCampaignDays(mcpUrl: string, campaignIds: string[
           ])
           out.set(id, {
             sent: num(top.sent_count),
-            replies: num(top.reply_count),
+            // Human replies only (out-of-office has its own column), as for Instantly.
+            replies: detail.non_ooo_reply_count !== undefined ? num(detail.non_ooo_reply_count) : num(top.reply_count),
             bounces: num(top.bounce_count),
             positive: num(top.positive_reply_count),
             outOfOffice: Math.max(num(detail.total_reply_count) - num(detail.non_ooo_reply_count), 0),
