@@ -5,6 +5,7 @@ import {
   announcedKey,
   isWebhookProvider,
   parsePositive,
+  publicOrigin,
   verifyWebhookToken,
 } from '@/lib/alerts/positive'
 import { summarizeForSlack } from '@/lib/alerts/ai-summary'
@@ -80,5 +81,5 @@ export async function POST(req: NextRequest, { params }: { params: { provider: s
 
 /** APP_URL pins the public origin (same as the safety net), so links match. */
 function appOrigin(req: NextRequest): string {
-  return process.env.APP_URL?.trim().replace(/\/$/, '') || req.nextUrl.origin
+  return publicOrigin(req.nextUrl.origin)
 }

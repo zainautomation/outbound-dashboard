@@ -4,6 +4,7 @@ import { redact } from '@/lib/authorize'
 import { buildDailySummary } from '@/lib/alerts/daily'
 import { postToSlack, slackConfigured, type SlackMessage } from '@/lib/alerts/slack'
 import { readSession } from '@/lib/session'
+import { publicOrigin } from '@/lib/alerts/positive'
 
 export const dynamic = 'force-dynamic'
 
@@ -33,7 +34,7 @@ export async function GET(req: NextRequest) {
   }
   if (!slackConfigured()) return NextResponse.json({ error: 'SLACK_WEBHOOK_URL is not set' }, { status: 503 })
   try {
-    const { message, chart, reports } = await buildDailySummary(new Date(), req.nextUrl.origin)
+    const { message, chart, reports } = await buildDailySummary(new Date(), publicOrigin(req.nextUrl.origin))
     await postToSlack(message)
     const image = await postChart(chart)
     return NextResponse.json({ ok: true, clients: reports.length, image })
@@ -48,7 +49,7 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   if (readSession(req)?.role !== 'admin') return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   const { preview } = await req.json().catch(() => ({}))
-  const { message, chart, reports } = await buildDailySummary(new Date(), preview ? undefined : req.nextUrl.origin)
+  const { message, chart, reports } = await buildDailySummary(new Date(), preview ? undefined : publicOrigin(req.nextUrl.origin))
   if (preview) return NextResponse.json({ ok: true, preview: true, message, reports })
   if (!slackConfigured()) return NextResponse.json({ error: 'SLACK_WEBHOOK_URL is not set' }, { status: 503 })
   try {

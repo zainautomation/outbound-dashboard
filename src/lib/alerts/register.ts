@@ -3,6 +3,7 @@ import type { Client } from '../clients'
 import { openMcpSession, parseToolJson } from '../providers/mcp'
 import { extractApiKey } from '../providers/smartlead'
 import { webhookUrl, type WebhookProvider } from './positive'
+import { getJson, setJson } from './store'
 
 /*
  * Registers the positive-reply webhooks on each platform so new positive
@@ -11,6 +12,11 @@ import { webhookUrl, type WebhookProvider } from './positive'
  */
 
 const WEBHOOK_NAME = 'Zutomate positive'
+/** HeyReach rejects webhook names over 25 characters. */
+const HEYREACH_NAME_MAX = 25
+/** Campaign ids our HeyReach webhooks cover, for when the listing omits them. */
+const heyreachCoveredKey = (clientId: string) => `heyreach:covered:${clientId}`
+const HEYREACH_COVERED_TTL_SECONDS = 400 * 24 * 60 * 60
 
 // Every status the dashboard counts as positive (see INSTANTLY_POSITIVE in providers/replies.ts).
 const INSTANTLY_EVENTS = [
@@ -167,7 +173,7 @@ async function registerHeyReach(client: Client, origin: string): Promise<Registe
       return result
     }
 
-    // Ours are named "Zutomate positive" (older) or "Zutomate positive · <ids>".
+    // Ours all start with "Zutomate positive".
     const ours = items(parseToolJson(await session.call('get_all_webhooks', { offset: 0, limit: 100 }), 'get_all_webhooks')).filter(w =>
       (str(w.webhookName) || str(w.name)).startsWith(WEBHOOK_NAME),
     )
@@ -176,23 +182,26 @@ async function registerHeyReach(client: Client, origin: string): Promise<Registe
       const ids = w.campaignIds ?? w.campaign_ids ?? w.campaigns
       if (Array.isArray(ids)) {
         for (const id of ids) covered.add(Number(id && typeof id === 'object' ? (id as Record<string, unknown>).id : id))
-      } else {
-        // The listing does not show campaigns: fall back to the ids in our name.
-        const named = (str(w.webhookName) || str(w.name)).match(/\d+/g)
-        named?.forEach(id => covered.add(Number(id)))
       }
     }
+    // The listing may not show campaigns: use the ids we recorded when creating them.
+    const remembered = ours.length ? ((await getJson<number[]>(heyreachCoveredKey(client.id)).catch(() => null)) ?? []) : []
+    remembered.forEach(id => covered.add(Number(id)))
     const missing = wanted.filter(id => !covered.has(id))
     if (ours.length) result.existing.push(`LEAD_AUTO_TAGGED_INTERESTED (${ours.length} webhook${ours.length === 1 ? '' : 's'})`)
     if (!missing.length) return result
 
     // A new webhook for the campaigns not yet covered; a lead seen twice still alerts once.
     await session.call('create_webhook', {
-      webhookName: `${WEBHOOK_NAME} · ${missing.join(',')}`.slice(0, 200),
+      // Unique per webhook, within HeyReach's 25-character limit.
+      webhookName: `${WEBHOOK_NAME} ${Date.now().toString(36).slice(-6)}`.slice(0, HEYREACH_NAME_MAX),
       webhookUrl: webhookUrl(origin, 'heyreach', client.id),
       eventType: 'LEAD_AUTO_TAGGED_INTERESTED',
       campaignIds: missing,
     })
+    await setJson(heyreachCoveredKey(client.id), [...new Set([...remembered, ...missing])], HEYREACH_COVERED_TTL_SECONDS).catch(err =>
+      console.error('HeyReach coverage not saved:', err instanceof Error ? err.message : err),
+    )
     result.created.push(`LEAD_AUTO_TAGGED_INTERESTED for ${missing.length} campaign${missing.length === 1 ? '' : 's'}`)
   } finally {
     session.close()
