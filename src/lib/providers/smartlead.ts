@@ -1,4 +1,5 @@
 import { isTransient, num, openMcpSession, parseToolJson } from './mcp'
+import { getJson, setJson } from '../alerts/store'
 import type { Campaign, CampaignAnalytics, CampaignStatus, DailyPoint, EmailAccount, ProviderData } from '../types'
 
 interface SmartleadCampaign {
@@ -6,6 +7,58 @@ interface SmartleadCampaign {
   name: string
   status: string
   created_at?: string
+}
+
+/** Smartlead's by-date analytics accept at most 30 days per call. */
+const WINDOW_DAYS = 30
+/** Older campaigns than this fall back to the all-replies count. */
+const MAX_WINDOWS = 24
+/** A window that ended this many days ago is final, so its count is kept. */
+const SETTLED_DAYS = 3
+const WINDOW_TTL_SECONDS = 60 * 24 * 60 * 60
+
+/**
+ * Lifetime replies without out-of-office auto-replies, to match Instantly's
+ * reply_count. Sums 30-day windows from the campaign's creation; settled
+ * windows are cached, so after the first run it is one call per campaign.
+ * Undefined when Smartlead does not return the split or the campaign is too old.
+ */
+async function humanReplies(
+  call: <T>(tool: string, args?: Record<string, unknown>) => Promise<T>,
+  campaign: SmartleadCampaign,
+): Promise<number | undefined> {
+  const created = campaign.created_at ? new Date(campaign.created_at) : null
+  if (!created || Number.isNaN(created.getTime())) return undefined
+  const today = new Date()
+  const first = new Date(Date.UTC(created.getUTCFullYear(), created.getUTCMonth(), created.getUTCDate()))
+  const windows: { start: Date; end: Date }[] = []
+  for (let start = first; start <= today; ) {
+    const end = new Date(start.getTime() + (WINDOW_DAYS - 1) * 86_400_000)
+    windows.push({ start, end: end > today ? today : end })
+    start = new Date(end.getTime() + 86_400_000)
+  }
+  if (windows.length > MAX_WINDOWS) return undefined
+
+  let total = 0
+  for (const w of windows) {
+    const settled = today.getTime() - w.end.getTime() > SETTLED_DAYS * 86_400_000
+    const key = `sl:nonooo:${campaign.id}:${isoDay(w.start)}`
+    const cached = settled ? await getJson<number>(key).catch(() => null) : null
+    if (typeof cached === 'number') {
+      total += cached
+      continue
+    }
+    const r = await call<SmartleadRangeAnalytics>('get_campaign_analytics_by_date', {
+      campaign_id: campaign.id,
+      start_date: isoDay(w.start),
+      end_date: isoDay(w.end),
+    })
+    if (r?.non_ooo_reply_count === undefined || r.non_ooo_reply_count === null) return undefined
+    const n = num(r.non_ooo_reply_count)
+    total += n
+    if (settled) await setJson(key, n, WINDOW_TTL_SECONDS).catch(() => {})
+  }
+  return total
 }
 
 /** Counts come back as strings from this API. */
@@ -17,12 +70,21 @@ interface SmartleadAnalytics {
   unique_sent_count?: string | number
   reply_count?: string | number
   bounce_count?: string | number
+  /** Emails sent plus emails still drafted — NOT the number of leads. */
   total_count?: string | number
-  /** Interested leads and their revenue live in the lead-stats block. */
+  /** Lead counts (total, not started, …), interested leads and revenue. */
   campaign_lead_stats?: {
+    total?: string | number
+    notStarted?: string | number
     interested?: string | number
     revenue?: string | number
   }
+}
+
+/** One campaign over a date range; replies split into all and non-out-of-office. */
+interface SmartleadRangeAnalytics {
+  total_reply_count?: string | number
+  non_ooo_reply_count?: string | number
 }
 
 /** The list response also carries SMTP/IMAP passwords — only these fields are ever read. */
@@ -180,13 +242,21 @@ export async function fetchSmartlead(mcpUrl: string): Promise<ProviderData> {
       await inBatches(campaignList, async c => {
         try {
           const a = await call<SmartleadAnalytics>('get_campaign_analytics', { campaign_id: c.id })
+          // total_count is emails sent + drafted, not leads: count leads from the
+          // lead stats, and "contacted" as every lead that has left "not started".
+          const stats = a.campaign_lead_stats
+          const leads = stats?.total !== undefined ? num(stats.total) : num(a.unique_sent_count)
+          const contacted = stats?.total !== undefined ? Math.max(leads - num(stats.notStarted), 0) : num(a.unique_sent_count)
+          // reply_count includes out-of-office replies; Instantly's does not.
+          const allReplies = num(a.reply_count)
+          const replies = allReplies > 0 ? ((await humanReplies(call, c).catch(err => (isTransient(err) ? Promise.reject(err) : undefined))) ?? allReplies) : 0
           return {
             campaignId: String(c.id),
             campaignName: a.name ?? c.name,
-            leads: num(a.total_count),
-            contacted: num(a.unique_sent_count),
+            leads,
+            contacted,
             sent: num(a.sent_count),
-            replies: num(a.reply_count),
+            replies,
             positiveReplies: num(a.campaign_lead_stats?.interested),
             bounces: num(a.bounce_count),
             opportunityValue: num(a.campaign_lead_stats?.revenue),
