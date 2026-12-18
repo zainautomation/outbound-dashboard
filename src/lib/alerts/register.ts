@@ -54,10 +54,16 @@ function items(res: unknown): Record<string, unknown>[] {
 
 const str = (v: unknown) => (typeof v === 'string' ? v : '')
 
-/** Category ids a Smartlead webhook listens to, whether listed as ids or as { id } objects. */
+/**
+ * Category ids a Smartlead webhook listens to. Smartlead's listing gives them
+ * as the keys of category_id_map ({ "1": ..., "2": ... }); arrays of ids or
+ * { id } objects are accepted too.
+ */
 function webhookCategoryIds(webhook: Record<string, unknown>): Set<number> {
-  const raw = webhook.category_ids ?? webhook.categories ?? webhook.lead_category_ids
-  const list = Array.isArray(raw) ? raw : []
+  const map = webhook.category_id_map
+  const raw = webhook.category_ids ?? webhook.categories ?? webhook.lead_category_ids ?? webhook.category_id
+  const list =
+    map && typeof map === 'object' && !Array.isArray(map) ? Object.keys(map) : Array.isArray(raw) ? raw : raw != null ? [raw] : []
   return new Set(
     list
       .map(c => (c && typeof c === 'object' ? Number((c as Record<string, unknown>).id) : Number(c)))
