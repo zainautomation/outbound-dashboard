@@ -53,6 +53,14 @@ function sign(data: string): string {
   return createHmac('sha256', secret()).update(data).digest('base64url')
 }
 
+/**
+ * Signs a value for a link that must work without a session (e.g. an image
+ * Slack fetches). `purpose` keeps these signatures apart from session tokens.
+ */
+export function signValue(purpose: string, value: string): string {
+  return sign(`${purpose}|${value}`).slice(0, 32)
+}
+
 export function createSessionToken(claims: Identity): string {
   const payload = { ...claims, exp: Math.floor(Date.now() / 1000) + MAX_AGE_SECONDS, pv: passwordVersion(claims) ?? undefined }
   const data = Buffer.from(JSON.stringify(payload)).toString('base64url')

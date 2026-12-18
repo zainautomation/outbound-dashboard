@@ -62,15 +62,16 @@ async function send(url: string, message: SlackMessage): Promise<void> {
  * Posts one message. 429s, 5xx and network errors are retried, honouring
  * Retry-After, and posts are spaced about a second apart. If Slack rejects the
  * blocks themselves (e.g. a field too long), the plain-text fallback is sent
- * instead, so one odd lead can never block the alerts behind it.
+ * instead, so one odd lead can never block the alerts behind it. Pass
+ * `textFallback: false` for a message whose text alone is useless (an image).
  */
-export async function postToSlack(message: SlackMessage): Promise<void> {
+export async function postToSlack(message: SlackMessage, opts: { textFallback?: boolean } = {}): Promise<void> {
   const url = process.env.SLACK_WEBHOOK_URL?.trim()
   if (!url) throw new SlackError('SLACK_WEBHOOK_URL is not set', false)
   try {
     await send(url, message)
   } catch (err) {
-    if (!(err instanceof SlackError) || err.retryable || !message.blocks) throw err
+    if (!(err instanceof SlackError) || err.retryable || !message.blocks || opts.textFallback === false) throw err
     await send(url, { text: message.text.slice(0, 3000) })
   }
 }
